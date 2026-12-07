@@ -2,6 +2,8 @@
 ///
 /// ("gemoji" name context: <https://github.com/github/gemoji>)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeShortCode {
     /// The shortcode that was resolved, e.g. "rabbit".
     pub code: String,
@@ -11,6 +13,14 @@ pub struct NodeShortCode {
 }
 
 impl NodeShortCode {
+    /// Create a new `NodeShortCode` with the given code and emoji.
+    pub fn new(code: impl Into<String>, emoji: impl Into<String>) -> Self {
+        NodeShortCode {
+            code: code.into(),
+            emoji: emoji.into(),
+        }
+    }
+
     /// Checks whether the input is a valid short code.
     pub fn resolve(code: &str) -> Option<Self> {
         let emoji = emojis::get_by_shortcode(code)?;
@@ -19,4 +29,10 @@ impl NodeShortCode {
             emoji: emoji.to_string(),
         })
     }
+}
+
+pub(crate) fn name_len(s: &str) -> usize {
+    s.bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-'))
+        .count()
 }

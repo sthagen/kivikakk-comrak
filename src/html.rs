@@ -6,31 +6,38 @@
 //! specialisation of formatting for specific node types.
 
 mod anchorizer;
+mod block_ids;
 mod context;
+#[cfg(feature = "grid_table")]
+mod grid_table;
+mod table_cell_indexer;
 
 use memchr_n::MemchrN;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::str;
 use std::sync::OnceLock;
 
-use crate::adapters::HeadingMeta;
+use crate::adapters::{CodefenceMeta, HeadingMeta, SyntaxHighlightMeta};
 use crate::character_set::character_set;
 use crate::ctype::isspace;
 #[cfg(feature = "shortcodes")]
 use crate::nodes::NodeShortCode;
 use crate::nodes::{
-    ListType, Node, NodeAlert, NodeBlockDirective, NodeCode, NodeCodeBlock, NodeFootnoteDefinition,
-    NodeFootnoteReference, NodeHeading, NodeHtmlBlock, NodeLink, NodeList, NodeMath, NodeTaskItem,
-    NodeValue, NodeWikiLink, TableAlignment,
+    CalloutFold, ListType, Node, NodeAlert, NodeBlockDirective, NodeCallout, NodeCode,
+    NodeCodeBlock, NodeFootnoteDefinition, NodeFootnoteReference, NodeHeading, NodeHtmlBlock,
+    NodeLink, NodeList, NodeMath, NodeMathBlock, NodeTableRow, NodeTaskItem, NodeValue,
+    NodeWikiLink, TableAlignment,
 };
 use crate::parser::options::{AlertStyleType, Options, Plugins};
-use crate::{node_matches, scanners};
+use crate::{node_matches, scanners, strings};
 
 #[doc(hidden)]
 pub use anchorizer::Anchorizer;
+pub(crate) use block_ids::BlockIds;
 pub use context::Context;
+pub(crate) use table_cell_indexer::TableCellIndexer;
 
 /// Formats an AST as HTML, modified by the given options.
 pub fn format_document(root: Node<'_>, options: &Options, output: &mut dyn Write) -> fmt::Result {
@@ -66,6 +73,7 @@ pub fn format_document_with_plugins(
 /// subtree in CommonMark — there are probably few other use cases for "plain"
 /// mode), or whether they should be skipped.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum ChildRendering {
     /// Indicates children should be rendered in full HTML as usual.
     HTML,
@@ -107,7 +115,7 @@ pub enum ChildRendering {
 /// # use comrak::{create_formatter, parse_document, Arena, Options, nodes::NodeValue, html::ChildRendering};
 /// # use std::fmt::Write;
 /// create_formatter!(CustomFormatter<usize>, {
-///     NodeValue::Emph => |context, entering| {
+///     NodeValue::Emph(..) => |context, entering| {
 ///         context.user += 1;
 ///         if entering {
 ///             context.write_str("<i>")?;
@@ -115,7 +123,7 @@ pub enum ChildRendering {
 ///             context.write_str("</i>")?;
 ///         }
 ///     },
-///     NodeValue::Strong => |context, entering| {
+///     NodeValue::Strong(..) => |context, entering| {
 ///         context.user += 1;
 ///         context.write_str(if entering { "<b>" } else { "</b>" })?;
 ///     },
@@ -287,6 +295,9 @@ pub fn format_document_with_formatter<'a, 'o, 'c: 'o, T>(
     // onto the stack and begin rendering first child.
 
     let mut context = Context::new(output, options, plugins, user);
+    context.block_ids = BlockIds::new(options, root);
+
+    reserve_written_ids(&mut context, root);
 
     enum Phase {
         Pre,
@@ -312,6 +323,10 @@ pub fn format_document_with_formatter<'a, 'o, 'c: 'o, T>(
                             }
                             NodeValue::Math(NodeMath { ref literal, .. }) => {
                                 context.escape(literal)?;
+                            }
+                            #[cfg(feature = "shortcodes")]
+                            NodeValue::ShortCode(ref nsc) => {
+                                context.escape(&nsc.emoji)?;
                             }
                             _ => (),
                         }
@@ -358,11 +373,11 @@ pub fn format_node_default<T>(
         NodeValue::Code(ref nc) => render_code(context, node, entering, nc),
         NodeValue::CodeBlock(ref ncb) => render_code_block(context, node, entering, ncb),
         NodeValue::Document => Ok(ChildRendering::HTML),
-        NodeValue::Emph => render_emph(context, node, entering),
+        NodeValue::Emph(..) => render_emph(context, node, entering),
         NodeValue::Heading(ref nh) => render_heading(context, node, entering, nh),
-        NodeValue::HtmlBlock(ref nhb) => render_html_block(context, entering, nhb),
+        NodeValue::HtmlBlock(ref nhb) => render_html_block(context, node, entering, nhb),
         #[cfg(feature = "phoenix_heex")]
-        NodeValue::HeexBlock(ref nhb) => render_heex_block(context, entering, nhb),
+        NodeValue::HeexBlock(ref nhb) => render_heex_block(context, node, entering, nhb),
         NodeValue::HtmlInline(ref literal) => render_html_inline(context, entering, literal),
         #[cfg(feature = "phoenix_heex")]
         NodeValue::HeexInline(ref literal) => render_heex_inline(context, entering, literal),
@@ -373,9 +388,10 @@ pub fn format_node_default<T>(
         NodeValue::List(ref nl) => render_list(context, node, entering, nl),
         NodeValue::Paragraph => render_paragraph(context, node, entering),
         NodeValue::SoftBreak => render_soft_break(context, node, entering),
-        NodeValue::Strong => render_strong(context, node, entering),
+        NodeValue::Strong(..) => render_strong(context, node, entering),
         NodeValue::Text(ref literal) => render_text(context, entering, literal),
-        NodeValue::ThematicBreak => render_thematic_break(context, node, entering),
+        NodeValue::ThematicBreak(..) => render_thematic_break(context, node, entering),
+        NodeValue::LinkReferenceDefinition(_) => Ok(ChildRendering::Skip),
 
         // GFM
         NodeValue::FootnoteDefinition(ref nfd) => {
@@ -384,16 +400,28 @@ pub fn format_node_default<T>(
         NodeValue::FootnoteReference(ref nfr) => {
             render_footnote_reference(context, node, entering, nfr)
         }
-        NodeValue::Strikethrough => render_strikethrough(context, node, entering),
+        NodeValue::Strikethrough(..) => render_strikethrough(context, node, entering),
         NodeValue::Highlight => render_highlight(context, node, entering),
         NodeValue::Insert => render_insert(context, node, entering),
         NodeValue::Table(_) => render_table(context, node, entering),
         NodeValue::TableCell => render_table_cell(context, node, entering),
-        NodeValue::TableRow(thead) => render_table_row(context, node, entering, thead),
+        NodeValue::TableRow(ref ntr) => render_table_row(context, node, entering, ntr.header),
+        #[cfg(feature = "grid_table")]
+        NodeValue::GridTable(_) => grid_table::render_grid_table(context, node, entering),
+        #[cfg(feature = "grid_table")]
+        NodeValue::GridTableRow(section) => {
+            grid_table::render_grid_table_row(context, node, entering, section)
+        }
+        #[cfg(feature = "grid_table")]
+        NodeValue::GridTableCell(ref cell) => {
+            grid_table::render_grid_table_cell(context, node, entering, cell)
+        }
         NodeValue::TaskItem(ref nti) => render_task_item(context, node, entering, nti),
 
         // Extensions
         NodeValue::Alert(ref alert) => render_alert(context, node, entering, alert),
+        NodeValue::Callout(ref nc) => render_callout(context, node, entering, nc),
+        NodeValue::CalloutTitle => render_callout_title(context, node, entering),
         NodeValue::DescriptionDetails => render_description_details(context, node, entering),
         NodeValue::DescriptionItem(_) => Ok(ChildRendering::HTML),
         NodeValue::DescriptionList => render_description_list(context, node, entering),
@@ -402,6 +430,7 @@ pub fn format_node_default<T>(
         NodeValue::EscapedTag(net) => render_escaped_tag(context, net),
         NodeValue::FrontMatter(_) => Ok(ChildRendering::HTML),
         NodeValue::Math(ref nm) => render_math(context, node, entering, nm),
+        NodeValue::MathBlock(ref nmb) => render_math_block(context, node, entering, nmb),
         NodeValue::MultilineBlockQuote(_) => render_multiline_block_quote(context, node, entering),
         NodeValue::Raw(ref literal) => render_raw(context, entering, literal),
         #[cfg(feature = "shortcodes")]
@@ -413,6 +442,8 @@ pub fn format_node_default<T>(
         NodeValue::WikiLink(ref nwl) => render_wiki_link(context, node, entering, nwl),
         NodeValue::Subtext => render_subtext(context, node, entering),
         NodeValue::BlockDirective(ref nbd) => render_block_directive(context, node, entering, nbd),
+        NodeValue::CommentInline(_) | NodeValue::MultilineComment(_) => Ok(ChildRendering::Skip),
+        NodeValue::BlockId(_) => Ok(ChildRendering::Skip),
     }
 }
 
@@ -433,6 +464,162 @@ pub fn render_sourcepos<T>(context: &mut Context<T>, node: Node<'_>) -> fmt::Res
     Ok(())
 }
 
+/// Write attributes for the given [`Node`] out to the supplied [`Context`].
+/// Each attribute written is preceded by a space; if no attributes are present,
+/// nothing is written.
+#[cfg(feature = "attributes")]
+pub fn render_attributes<T>(context: &mut Context<T>, node: Node<'_>) -> fmt::Result {
+    write_attributes(context, node, &[])
+}
+
+#[cfg(feature = "attributes")]
+fn attributes_enabled<T>(context: &Context<T>) -> bool {
+    context.options.render.attributes && context.options.render.r#unsafe
+}
+
+#[cfg(feature = "attributes")]
+fn write_attributes<T>(context: &mut Context<T>, node: Node<'_>, written: &[&str]) -> fmt::Result {
+    if !attributes_enabled(context) {
+        return Ok(());
+    }
+    let ast = node.data();
+    let Some(attrs) = &ast.attrs else {
+        return Ok(());
+    };
+    let taken = |name: &str| written.iter().any(|w| w.eq_ignore_ascii_case(name));
+    if !taken("id")
+        && let Some(id) = &attrs.id
+    {
+        context.write_str(" id=\"")?;
+        context.escape(id)?;
+        context.write_str("\"")?;
+    }
+    if !taken("class") && !attrs.classes.is_empty() {
+        context.write_str(" class=\"")?;
+        context.escape(&attrs.classes.join(" "))?;
+        context.write_str("\"")?;
+    }
+    for (key, value) in &attrs.pairs {
+        if taken(key) {
+            continue;
+        }
+        write!(context, " {key}=\"")?;
+        context.escape(value)?;
+        context.write_str("\"")?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "attributes")]
+fn written_with_sourcepos<'n, T>(context: &Context<T>, names: &[&'n str]) -> Vec<&'n str> {
+    let mut written = names.to_vec();
+    if context.options.render.sourcepos {
+        written.push("data-sourcepos");
+    }
+    written
+}
+
+#[cfg(feature = "attributes")]
+fn explicit_id<T>(context: &Context<T>, node: Node<'_>) -> Option<String> {
+    if !attributes_enabled(context) {
+        return None;
+    }
+    node.data().attrs.as_ref()?.id.clone()
+}
+
+#[cfg(not(feature = "attributes"))]
+fn explicit_id<T>(_context: &Context<T>, _node: Node<'_>) -> Option<String> {
+    None
+}
+
+fn reserve_written_ids<T>(context: &mut Context<T>, root: Node<'_>) {
+    let options = context.options;
+    let Some(prefix) = options.extension.header_id_prefix.as_deref() else {
+        return;
+    };
+
+    let mut written = vec![];
+    for node in root.descendants() {
+        let explicit = explicit_id(context, node);
+        match node.data().value {
+            NodeValue::Heading(..) => {
+                if let Some(id) = explicit {
+                    context.anchorizer.reserve(id);
+                }
+                continue;
+            }
+            NodeValue::FootnoteDefinition(ref nfd) => {
+                written.push(format!("fn-{}", href_escaped(options, &nfd.name)));
+            }
+            NodeValue::FootnoteReference(ref nfr) => {
+                written.push(href_escaped(options, &footnote_ref_id(nfr)));
+            }
+            _ => {}
+        }
+        written.extend(explicit);
+        if let Some(name) = context.block_ids.get(node) {
+            written.push(format!("^{name}"));
+        }
+    }
+
+    for id in written {
+        if let Some(rest) = id.strip_prefix(prefix) {
+            context.anchorizer.reserve(rest.to_string());
+        }
+    }
+}
+
+fn href_escaped(options: &Options<'_>, buffer: &str) -> String {
+    let mut out = String::new();
+    escape_href(&mut out, buffer, options.parse.relaxed_autolinks).unwrap();
+    out
+}
+
+fn footnote_ref_id(nfr: &NodeFootnoteReference) -> String {
+    if nfr.ref_num > 1 {
+        format!("fnref-{}-{}", nfr.name, nfr.ref_num)
+    } else {
+        format!("fnref-{}", nfr.name)
+    }
+}
+
+#[cfg(feature = "attributes")]
+fn extend_with_attributes<'a, T>(
+    context: &Context<T>,
+    ast: &'a crate::nodes::Ast,
+    map: &mut BTreeMap<&'a str, Cow<'a, str>>,
+) {
+    if !attributes_enabled(context) {
+        return;
+    }
+    let Some(attrs) = &ast.attrs else {
+        return;
+    };
+    if let Some(id) = &attrs.id {
+        map.entry("id").or_insert(id.into());
+    }
+    if !attrs.classes.is_empty() {
+        map.entry("class")
+            .or_insert(Cow::Owned(attrs.classes.join(" ")));
+    }
+    for (key, value) in &attrs.pairs {
+        map.entry(key.as_str()).or_insert(value.into());
+    }
+}
+
+/// Renders the `id` attribute of a block labelled by a trailing Obsidian block
+/// identifier, e.g. `id="^abc123"`.
+pub fn render_block_id<T>(context: &mut Context<T>, node: Node<'_>) -> fmt::Result {
+    let Some(name) = context.block_ids.get(node) else {
+        return Ok(());
+    };
+
+    let name = name.to_string();
+    context.write_str(" id=\"^")?;
+    context.escape(&name)?;
+    context.write_str("\"")
+}
+
 fn render_block_directive<T>(
     context: &mut Context<T>,
     node: Node<'_>,
@@ -444,6 +631,7 @@ fn render_block_directive<T>(
         context.write_str("<div class=\"")?;
         context.escape(&nbd.info)?;
         context.write_str("\"")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
     } else {
@@ -463,6 +651,7 @@ fn render_block_quote<T>(
     if entering {
         context.cr()?;
         context.write_str("<blockquote")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
         context.lf()?;
@@ -483,6 +672,8 @@ fn render_code<T>(
     if entering {
         context.write_str("<code")?;
         render_sourcepos(context, node)?;
+        #[cfg(feature = "attributes")]
+        write_attributes(context, node, &written_with_sourcepos(context, &[]))?;
         context.write_str(">")?;
         context.escape(&nc.literal)?;
         context.write_str("</code>")?;
@@ -498,20 +689,13 @@ fn render_code_block<T>(
     ncb: &NodeCodeBlock,
 ) -> Result<ChildRendering, fmt::Error> {
     if entering {
-        let info = &ncb.info;
-        let info_bytes = info.as_bytes();
-        let mut first_tag = 0;
-
-        while first_tag < info.len() && !isspace(info_bytes[first_tag]) {
-            first_tag += 1;
+        if ncb.is_math(context.options) {
+            return render_math_code_block(context, node, &ncb.literal);
         }
 
-        let lang = &info[..first_tag];
-        let meta = info[first_tag..].trim();
+        let (lang, meta) = split_info_string(&ncb.info);
 
-        if lang.eq("math") {
-            render_math_code_block(context, node, &ncb.literal)?;
-        } else if !lang.is_empty()
+        if !lang.is_empty()
             && let Some(adapter) = context.plugins.render.codefence_renderers.get(lang)
         {
             context.cr()?;
@@ -521,65 +705,89 @@ fn render_code_block<T>(
                 None
             };
 
-            adapter.write(context, lang, meta, &ncb.literal, sourcepos)?;
+            adapter.write(
+                context,
+                &CodefenceMeta::new(lang, meta, &ncb.literal, sourcepos),
+            )?;
             return Ok(ChildRendering::HTML);
         }
 
-        if !lang.eq("math") {
-            context.cr()?;
+        context.cr()?;
 
-            let mut pre_attributes: HashMap<&str, Cow<str>> = HashMap::new();
-            let mut code_attributes: HashMap<&str, Cow<str>> = HashMap::new();
-            let code_attr: String;
+        let ast = node.data();
+        let (pre_attributes, code_attributes) = code_block_attributes(context, &ast, false);
 
-            let literal = &ncb.literal;
+        match context.plugins.render.codefence_syntax_highlighter {
+            None => {
+                write_opening_tag(context, "pre", pre_attributes.into_iter())?;
+                write_opening_tag(context, "code", code_attributes.into_iter())?;
 
-            if !info.is_empty() {
-                if context.options.render.github_pre_lang {
-                    pre_attributes.insert("lang", lang.into());
+                context.escape(&ncb.literal)?;
 
-                    if context.options.render.full_info_string && !meta.is_empty() {
-                        pre_attributes.insert("data-meta", meta.trim().into());
-                    }
-                } else {
-                    code_attr = format!("language-{}", lang);
-                    code_attributes.insert("class", code_attr.into());
-
-                    if context.options.render.full_info_string && !meta.is_empty() {
-                        code_attributes.insert("data-meta", meta.into());
-                    }
-                }
+                context.write_str("</code></pre>")?;
+                context.lf()?
             }
+            Some(highlighter) => {
+                let highlight = SyntaxHighlightMeta::new(lang, meta, &ncb.literal);
+                highlighter.write_pre_tag(context, &highlight, pre_attributes)?;
+                highlighter.write_code_tag(context, &highlight, code_attributes)?;
+                highlighter.write_highlighted(context, &highlight)?;
 
-            if context.options.render.sourcepos {
-                let ast = node.data();
-                pre_attributes.insert("data-sourcepos", ast.sourcepos.to_string().into());
-            }
-
-            match context.plugins.render.codefence_syntax_highlighter {
-                None => {
-                    write_opening_tag(context, "pre", pre_attributes.into_iter())?;
-                    write_opening_tag(context, "code", code_attributes.into_iter())?;
-
-                    context.escape(literal)?;
-
-                    context.write_str("</code></pre>")?;
-                    context.lf()?
-                }
-                Some(highlighter) => {
-                    highlighter.write_pre_tag(context, pre_attributes)?;
-                    highlighter.write_code_tag(context, code_attributes)?;
-
-                    highlighter.write_highlighted(context, Some(lang), &ncb.literal)?;
-
-                    context.write_str("</code></pre>")?;
-                    context.lf()?
-                }
+                context.write_str("</code></pre>")?;
+                context.lf()?
             }
         }
     }
 
     Ok(ChildRendering::HTML)
+}
+
+fn split_info_string(info: &str) -> (&str, &str) {
+    let lang_end = info.bytes().position(isspace).unwrap_or(info.len());
+    (&info[..lang_end], strings::ltrim_slice(&info[lang_end..]))
+}
+
+type Attributes<'a> = BTreeMap<&'a str, Cow<'a, str>>;
+
+fn code_block_attributes<'a, T>(
+    context: &Context<T>,
+    ast: &'a crate::nodes::Ast,
+    math: bool,
+) -> (Attributes<'a>, Attributes<'a>) {
+    let NodeValue::CodeBlock(ref ncb) = ast.value else {
+        unreachable!()
+    };
+    let (lang, meta) = split_info_string(&ncb.info);
+
+    let mut pre_attributes = Attributes::new();
+    let mut code_attributes = Attributes::new();
+
+    if !ncb.info.is_empty() {
+        let lang_attributes = if context.options.render.github_pre_lang {
+            pre_attributes.insert("lang", lang.into());
+            &mut pre_attributes
+        } else {
+            code_attributes.insert("class", format!("language-{lang}").into());
+            &mut code_attributes
+        };
+
+        if context.options.render.full_info_string && !meta.is_empty() {
+            lang_attributes.insert("data-meta", meta.into());
+        }
+
+        if math {
+            lang_attributes.insert("data-math-style", "display".into());
+        }
+    }
+
+    if context.options.render.sourcepos {
+        pre_attributes.insert("data-sourcepos", ast.sourcepos.to_string().into());
+    }
+
+    #[cfg(feature = "attributes")]
+    extend_with_attributes(context, ast, &mut pre_attributes);
+
+    (pre_attributes, code_attributes)
 }
 
 fn render_emph<T>(
@@ -612,14 +820,29 @@ fn render_heading<T>(
 
                 if let Some(prefix) = &context.options.extension.header_id_prefix {
                     let text_content = node.collect_text();
-                    let id = context.anchorizer.anchorize(&text_content);
+                    let id = match explicit_id(context, node) {
+                        Some(id) => id,
+                        None => context.anchorizer.anchorize(&text_content),
+                    };
 
-                    write!(context, r##" id="{prefix}{id}""##)?;
+                    context.write_str(" id=\"")?;
+                    context.escape(prefix)?;
+                    context.escape(&id)?;
+                    context.write_str("\"")?;
                     context.current_anchorized_id = Some(id);
                     context.current_heading_text = Some(text_content);
                 };
 
+                render_block_id(context, node)?;
                 render_sourcepos(context, node)?;
+                #[cfg(feature = "attributes")]
+                {
+                    let id_written = context.options.extension.header_id_prefix.is_some()
+                        || context.block_ids.get(node).is_some();
+                    let written =
+                        written_with_sourcepos(context, if id_written { &["id"] } else { &[] });
+                    write_attributes(context, node, &written)?;
+                }
                 context.write_str(">")?;
             } else {
                 if let Some(prefix) = &context.options.extension.header_id_prefix {
@@ -630,10 +853,10 @@ fn render_heading<T>(
                     } else {
                         ""
                     };
-                    write!(
-                        context,
-                        r##"<a href="#{href_prefix}{id}" aria-label="Link to heading '"##
-                    )?;
+                    context.write_str("<a href=\"#")?;
+                    context.escape(href_prefix)?;
+                    context.escape(&id)?;
+                    context.write_str("\" aria-label=\"Link to heading '")?;
                     context.escape(&text_content)?;
                     context.write_str(r#"'" data-heading-content=""#)?;
                     context.escape(&text_content)?;
@@ -644,25 +867,23 @@ fn render_heading<T>(
             }
         }
         Some(adapter) => {
+            let sourcepos = if context.options.render.sourcepos {
+                Some(node.data().sourcepos)
+            } else {
+                None
+            };
             if entering {
-                let heading = HeadingMeta {
-                    level: nh.level,
-                    content: node.collect_text(),
-                };
+                let heading = HeadingMeta::new(nh.level, node.collect_text(), sourcepos);
 
                 context.cr()?;
-                let sp = if context.options.render.sourcepos {
-                    Some(node.data().sourcepos)
-                } else {
-                    None
-                };
-                adapter.enter(context, &heading, sp)?;
+                adapter.enter(context, &heading)?;
                 context.current_heading_text = Some(heading.content);
             } else {
-                let heading = HeadingMeta {
-                    level: nh.level,
-                    content: context.current_heading_text.take().unwrap(),
-                };
+                let heading = HeadingMeta::new(
+                    nh.level,
+                    context.current_heading_text.take().unwrap(),
+                    sourcepos,
+                );
                 adapter.exit(context, &heading)?;
             }
         }
@@ -673,12 +894,13 @@ fn render_heading<T>(
 
 fn render_html_block<T>(
     context: &mut Context<T>,
+    node: Node<'_>,
     entering: bool,
     nhb: &NodeHtmlBlock,
 ) -> Result<ChildRendering, fmt::Error> {
     // No sourcepos.
     if entering {
-        context.cr()?;
+        cr_beside(context, node.preceding_siblings().skip(1))?;
         let literal = &nhb.literal;
         #[allow(deprecated)]
         if context.options.render.escape {
@@ -688,22 +910,56 @@ fn render_html_block<T>(
         } else {
             context.write_str(literal)?;
         }
-        context.cr()?;
+        cr_beside(context, node.following_siblings().skip(1))?;
     }
 
     Ok(ChildRendering::HTML)
 }
 
+fn cr_beside<'a, T>(
+    context: &mut Context<T>,
+    siblings: impl Iterator<Item = Node<'a>>,
+) -> fmt::Result {
+    if next_is_tight_paragraph(siblings) {
+        context.ensure_lf()
+    } else {
+        context.cr()
+    }
+}
+
+fn next_is_tight_paragraph<'a>(mut siblings: impl Iterator<Item = Node<'a>>) -> bool {
+    siblings
+        .find(|sibling| !node_matches!(sibling, NodeValue::MultilineComment(..)))
+        .is_some_and(|sibling| {
+            node_matches!(sibling, NodeValue::Paragraph) && is_tight_paragraph(sibling)
+        })
+}
+
+fn is_tight_paragraph(node: Node<'_>) -> bool {
+    node.parent()
+        .and_then(|n| n.parent())
+        .is_some_and(|n| match n.data().value {
+            NodeValue::List(ref nl) => nl.tight,
+            NodeValue::DescriptionItem(ref ndi) => ndi.tight,
+            _ => false,
+        })
+        || node
+            .parent()
+            .is_some_and(|n| node_matches!(n, NodeValue::DescriptionTerm))
+        || is_sole_grid_table_cell_child(node)
+}
+
 #[cfg(feature = "phoenix_heex")]
 fn render_heex_block<T>(
     context: &mut Context<T>,
+    node: Node<'_>,
     entering: bool,
     nhb: &crate::nodes::NodeHeexBlock,
 ) -> Result<ChildRendering, fmt::Error> {
     if entering {
-        context.cr()?;
+        cr_beside(context, node.preceding_siblings().skip(1))?;
         context.write_str(&nhb.literal)?;
-        context.cr()?;
+        cr_beside(context, node.following_siblings().skip(1))?;
     }
 
     Ok(ChildRendering::HTML)
@@ -770,7 +1026,17 @@ fn render_image<T>(
             context.write_str("\" title=\"")?;
             context.escape(&nl.title)?;
         }
-        context.write_str("\" />")?;
+        context.write_str("\"")?;
+        #[cfg(feature = "attributes")]
+        {
+            let names: &[&str] = if nl.title.is_empty() {
+                &["src", "alt"]
+            } else {
+                &["src", "alt", "title"]
+            };
+            write_attributes(context, node, &written_with_sourcepos(context, names))?;
+        }
+        context.write_str(" />")?;
         if context.options.render.figure_with_caption {
             if !nl.title.is_empty() {
                 context.write_str("<figcaption>")?;
@@ -792,6 +1058,7 @@ fn render_item<T>(
     if entering {
         context.cr()?;
         context.write_str("<li")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
     } else {
@@ -844,7 +1111,17 @@ fn render_link<T>(
                 context.write_str("\" title=\"")?;
                 context.escape(&nl.title)?;
             }
-            context.write_str("\">")?;
+            context.write_str("\"")?;
+            #[cfg(feature = "attributes")]
+            {
+                let names: &[&str] = if nl.title.is_empty() {
+                    &["href"]
+                } else {
+                    &["href", "title"]
+                };
+                write_attributes(context, node, &written_with_sourcepos(context, names))?;
+            }
+            context.write_str(">")?;
         } else {
             context.write_str("</a>")?;
         }
@@ -902,22 +1179,19 @@ fn render_paragraph<T>(
     node: Node<'_>,
     entering: bool,
 ) -> Result<ChildRendering, fmt::Error> {
-    let tight = node
+    // Skip <p> tags when inside a CalloutTitle.
+    if node
         .parent()
-        .and_then(|n| n.parent())
-        .is_some_and(|n| match n.data().value {
-            NodeValue::List(nl) => nl.tight,
-            NodeValue::DescriptionItem(ndi) => ndi.tight,
-            _ => false,
-        })
-        || node
-            .parent()
-            .is_some_and(|n| node_matches!(n, NodeValue::DescriptionTerm));
+        .is_some_and(|p| node_matches!(p, NodeValue::CalloutTitle))
+    {
+        return Ok(ChildRendering::HTML);
+    }
 
-    if !tight {
+    if !is_tight_paragraph(node) {
         if entering {
             context.cr()?;
             context.write_str("<p")?;
+            render_block_id(context, node)?;
             render_sourcepos(context, node)?;
             context.write_str(">")?;
         } else {
@@ -931,9 +1205,24 @@ fn render_paragraph<T>(
             context.write_str("</p>")?;
             context.lf()?;
         }
+    } else if entering && next_is_tight_paragraph(node.preceding_siblings().skip(1)) {
+        context.write_str("\n")?;
     }
 
     Ok(ChildRendering::HTML)
+}
+
+#[cfg(feature = "grid_table")]
+fn is_sole_grid_table_cell_child(node: Node<'_>) -> bool {
+    node.parent()
+        .is_some_and(|n| node_matches!(n, NodeValue::GridTableCell(..)))
+        && node.previous_sibling().is_none()
+        && node.next_sibling().is_none()
+}
+
+#[cfg(not(feature = "grid_table"))]
+fn is_sole_grid_table_cell_child(_node: Node<'_>) -> bool {
+    false
 }
 
 fn render_soft_break<T>(
@@ -962,7 +1251,7 @@ fn render_strong<T>(
 ) -> Result<ChildRendering, fmt::Error> {
     let parent_node = node.parent();
     if !context.options.render.gfm_quirks
-        || (parent_node.is_none() || !node_matches!(parent_node.unwrap(), NodeValue::Strong))
+        || (parent_node.is_none() || !node_matches!(parent_node.unwrap(), NodeValue::Strong(..)))
     {
         if entering {
             context.write_str("<strong")?;
@@ -1028,6 +1317,7 @@ fn render_footnote_definition<T>(
         context.write_str(" id=\"fn-")?;
         context.escape_href(&nfd.name)?;
         context.write_str("\">")?;
+        context.cr()?;
     } else {
         if put_footnote_backref(context, nfd)? {
             context.lf()?;
@@ -1046,10 +1336,7 @@ fn render_footnote_reference<T>(
     nfr: &NodeFootnoteReference,
 ) -> Result<ChildRendering, fmt::Error> {
     if entering {
-        let mut ref_id = format!("fnref-{}", nfr.name);
-        if nfr.ref_num > 1 {
-            ref_id = format!("{}-{}", ref_id, nfr.ref_num);
-        }
+        let ref_id = footnote_ref_id(nfr);
 
         context.write_str("<sup")?;
         render_sourcepos(context, node)?;
@@ -1119,6 +1406,7 @@ fn render_table<T>(
     if entering {
         context.cr()?;
         context.write_str("<table")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
         context.lf()?;
@@ -1150,7 +1438,7 @@ fn render_table_cell<T>(
     };
     let row = &row_node.data().value;
     let in_header = match *row {
-        NodeValue::TableRow(header) => header,
+        NodeValue::TableRow(ref ntr) => ntr.header,
         _ => panic!("rendered a table cell contained by something other than a table row"),
     };
 
@@ -1175,25 +1463,8 @@ fn render_table_cell<T>(
             render_sourcepos(context, node)?;
         }
 
-        let mut start = row_node.first_child().unwrap(); // guaranteed to exist because `node' itself does!
-        let mut i = 0;
-        while !start.same_node(node) {
-            i += 1;
-            start = start.next_sibling().unwrap();
-        }
-
-        match alignments[i] {
-            TableAlignment::Left => {
-                context.write_str(" align=\"left\"")?;
-            }
-            TableAlignment::Right => {
-                context.write_str(" align=\"right\"")?;
-            }
-            TableAlignment::Center => {
-                context.write_str(" align=\"center\"")?;
-            }
-            TableAlignment::None => (),
-        }
+        let alignment = alignments[context.table_cell_indexer.index(node)];
+        render_alignment(context, alignment)?;
 
         context.write_str(">")?;
     } else if in_header {
@@ -1203,6 +1474,15 @@ fn render_table_cell<T>(
     }
 
     Ok(ChildRendering::HTML)
+}
+
+fn render_alignment<T>(context: &mut Context<T>, alignment: TableAlignment) -> fmt::Result {
+    match alignment {
+        TableAlignment::Left => context.write_str(" align=\"left\""),
+        TableAlignment::Right => context.write_str(" align=\"right\""),
+        TableAlignment::Center => context.write_str(" align=\"center\""),
+        TableAlignment::None => Ok(()),
+    }
 }
 
 fn render_table_row<T>(
@@ -1217,7 +1497,7 @@ fn render_table_row<T>(
             context.write_str("<thead>")?;
             context.lf()?;
         } else if let Some(n) = node.previous_sibling()
-            && let NodeValue::TableRow(true) = n.data().value
+            && let NodeValue::TableRow(NodeTableRow { header: true }) = n.data().value
         {
             context.write_str("<tbody>")?;
             context.lf()?;
@@ -1249,12 +1529,13 @@ fn render_task_item<T>(
         .unwrap_or_default();
 
     if entering {
-        context.cr()?;
         if write_li {
+            context.cr()?;
             context.write_str("<li")?;
             if context.options.render.tasklist_classes {
                 context.write_str(" class=\"task-list-item\"")?;
             }
+            render_block_id(context, node)?;
             render_sourcepos(context, node)?;
             context.write_str(">")?;
         }
@@ -1297,6 +1578,7 @@ fn render_alert<T>(
                 .css_class(context.options.render.alert_style),
         )?;
         context.write_str("\"")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
         context.lf()?;
@@ -1333,6 +1615,7 @@ fn render_description_details<T>(
 ) -> Result<ChildRendering, fmt::Error> {
     if entering {
         context.write_str("<dd")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
     } else {
@@ -1340,6 +1623,75 @@ fn render_description_details<T>(
         context.lf()?;
     }
 
+    Ok(ChildRendering::HTML)
+}
+
+fn render_callout<T>(
+    context: &mut Context<T>,
+    node: Node<'_>,
+    entering: bool,
+    nc: &NodeCallout,
+) -> Result<ChildRendering, fmt::Error> {
+    if entering {
+        context.cr()?;
+        write!(context, "<div class=\"callout\" data-callout=\"")?;
+        context.escape(&nc.callout_type)?;
+        write!(context, "\"")?;
+        if let Some(meta) = &nc.metadata {
+            write!(context, " data-callout-metadata=\"")?;
+            context.escape(meta)?;
+            write!(context, "\"")?;
+        }
+        let fold = match nc.fold {
+            CalloutFold::None => "none",
+            CalloutFold::Expanded => "expanded",
+            CalloutFold::Collapsed => "collapsed",
+        };
+        write!(context, " data-callout-fold=\"{}\"", fold)?;
+        render_block_id(context, node)?;
+        render_sourcepos(context, node)?;
+        context.write_str(">")?;
+        context.lf()?;
+
+        // If first child is not a CalloutTitle, emit a default title then open content.
+        let has_title = node
+            .first_child()
+            .is_some_and(|ch| node_matches!(ch, NodeValue::CalloutTitle));
+        if !has_title {
+            context.write_str("<div class=\"callout-title\">")?;
+            context.escape(&nc.default_title())?;
+            context.write_str("</div>")?;
+            context.lf()?;
+            context.write_str("<div class=\"callout-content\">")?;
+            context.lf()?;
+        }
+    } else {
+        context.cr()?;
+        context.write_str("</div>")?;
+        context.lf()?;
+        context.write_str("</div>")?;
+        context.lf()?;
+    }
+    Ok(ChildRendering::HTML)
+}
+
+fn render_callout_title<T>(
+    context: &mut Context<T>,
+    node: Node<'_>,
+    entering: bool,
+) -> Result<ChildRendering, fmt::Error> {
+    if entering {
+        context.write_str("<div class=\"callout-title\"")?;
+        render_sourcepos(context, node)?;
+        context.write_str(">")?;
+        context.lf()?;
+    } else {
+        context.cr()?;
+        context.write_str("</div>")?;
+        context.lf()?;
+        context.write_str("<div class=\"callout-content\">")?;
+        context.lf()?;
+    }
     Ok(ChildRendering::HTML)
 }
 
@@ -1351,6 +1703,7 @@ fn render_description_list<T>(
     if entering {
         context.cr()?;
         context.write_str("<dl")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
         context.lf()?;
@@ -1369,6 +1722,7 @@ fn render_description_term<T>(
 ) -> Result<ChildRendering, fmt::Error> {
     if entering {
         context.write_str("<dt")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
     } else {
@@ -1435,6 +1789,34 @@ pub fn render_math<T>(
     Ok(ChildRendering::HTML)
 }
 
+/// Renders a block math span delimited by standalone `$$` lines using `<div>`.
+pub fn render_math_block<T>(
+    context: &mut Context<T>,
+    node: Node<'_>,
+    entering: bool,
+    nmb: &NodeMathBlock,
+) -> Result<ChildRendering, fmt::Error> {
+    if entering {
+        context.cr()?;
+
+        let mut tag_attributes: Vec<(&str, Cow<str>)> = Vec::new();
+        tag_attributes.push(("data-math-style", "display".into()));
+
+        if context.options.render.sourcepos {
+            let ast = node.data();
+            tag_attributes.push(("data-sourcepos", ast.sourcepos.to_string().into()));
+        }
+
+        write_opening_tag(context, "div", tag_attributes)?;
+        context.lf()?;
+        context.escape(&nmb.literal)?;
+        context.write_str("</div>")?;
+        context.lf()?;
+    }
+
+    Ok(ChildRendering::HTML)
+}
+
 /// Renders a math code block, ```` ```math ```` using `<pre><code>`.
 pub fn render_math_code_block<T>(
     context: &mut Context<T>,
@@ -1443,25 +1825,8 @@ pub fn render_math_code_block<T>(
 ) -> Result<ChildRendering, fmt::Error> {
     context.cr()?;
 
-    // use vectors to ensure attributes always written in the same order,
-    // for testing stability
-    let mut pre_attributes: Vec<(&str, Cow<str>)> = Vec::new();
-    let mut code_attributes: Vec<(&str, Cow<str>)> = Vec::new();
-    let lang_str = "math";
-
-    if context.options.render.github_pre_lang {
-        pre_attributes.push(("lang", lang_str.into()));
-        pre_attributes.push(("data-math-style", "display".into()));
-    } else {
-        let code_attr = format!("language-{}", lang_str);
-        code_attributes.push(("class", code_attr.into()));
-        code_attributes.push(("data-math-style", "display".into()));
-    }
-
-    if context.options.render.sourcepos {
-        let ast = node.data();
-        pre_attributes.push(("data-sourcepos", ast.sourcepos.to_string().into()));
-    }
+    let ast = node.data();
+    let (pre_attributes, code_attributes) = code_block_attributes(context, &ast, true);
 
     write_opening_tag(context, "pre", pre_attributes.into_iter())?;
     write_opening_tag(context, "code", code_attributes.into_iter())?;
@@ -1481,6 +1846,7 @@ fn render_multiline_block_quote<T>(
     if entering {
         context.cr()?;
         context.write_str("<blockquote")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
         context.lf()?;
@@ -1560,6 +1926,7 @@ fn render_subtext<T>(
     if entering {
         context.cr()?;
         context.write_str("<p><sub")?;
+        render_block_id(context, node)?;
         render_sourcepos(context, node)?;
         context.write_str(">")?;
     } else {

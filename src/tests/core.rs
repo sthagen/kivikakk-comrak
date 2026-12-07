@@ -514,6 +514,22 @@ fn entities() {
 }
 
 #[test]
+fn entities_ecs() {
+    html_opts!(
+        [parse.escaped_char_spans],
+        concat!(
+            "This is &amp;, &copy;, &trade;, \\&trade;, &xyz;, &NotEqualTilde;.\n",
+            "\n",
+            "&#8734; &#x221e;\n"
+        ),
+        concat!(
+            "<p>This is &amp;, ©, ™, &amp;trade;, &amp;xyz;, \u{2242}\u{338}.</p>\n",
+            "<p>∞ ∞</p>\n"
+        ),
+    );
+}
+
+#[test]
 fn links() {
     html(
         concat!(
@@ -696,7 +712,7 @@ fn link_sourcepos_newline_n_between_dest_and_title() {
         "[link](   /uri\n  \"title\"  )\n",
         (document (1:1-2:12) [
             (paragraph (1:1-2:12) [
-                (link (1:1-1:14) "/uri" [
+                (link (1:1-2:12) "/uri" [
                     (text (1:2-1:5) "link")
                 ])
             ])
@@ -711,7 +727,7 @@ fn link_sourcepos_newline_r_between_dest_and_title() {
         "[link](   /uri\r  \"title\"  )\r",
         (document (1:1-2:12) [
             (paragraph (1:1-2:12) [
-                (link (1:1-1:14) "/uri" [
+                (link (1:1-2:12) "/uri" [
                     (text (1:2-1:5) "link")
                 ])
             ])
@@ -726,7 +742,7 @@ fn link_sourcepos_newline_rn_between_dest_and_title() {
         "[link](   /uri\r\n  \"title\"  )\r\n",
         (document (1:1-2:12) [
             (paragraph (1:1-2:12) [
-                (link (1:1-1:14) "/uri" [
+                (link (1:1-2:12) "/uri" [
                     (text (1:2-1:5) "link")
                 ])
             ])
@@ -864,6 +880,72 @@ fn listitem_sourcepos_multiline_2() {
                     ])
                 ])
             ])
+        ])
+    );
+}
+
+#[test]
+fn listitem_sourcepos_blank_line_before_block() {
+    assert_ast_match!(
+        [],
+        "- a\n"
+        "\n"
+        "# h\n",
+        (document (1:1-3:3) [
+            (list (1:1-1:3) [
+                (item (1:1-1:3) [
+                    (paragraph (1:3-1:3) [
+                        (text (1:3-1:3) "a")
+                    ])
+                ])
+            ])
+            (heading (3:1-3:3) [
+                (text (3:3-3:3) "h")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "- > q\n"
+        "\n"
+        "---\n",
+        (document (1:1-3:3) [
+            (list (1:1-1:5) [
+                (item (1:1-1:5) [
+                    (block_quote (1:3-1:5) [
+                        (paragraph (1:5-1:5) [
+                            (text (1:5-1:5) "q")
+                        ])
+                    ])
+                ])
+            ])
+            (thematic_break (3:1-3:3))
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "1. a\n"
+        "   - b\n"
+        "\n"
+        "<div>\n",
+        (document (1:1-4:5) [
+            (list (1:1-2:6) [
+                (item (1:1-2:6) [
+                    (paragraph (1:4-1:4) [
+                        (text (1:4-1:4) "a")
+                    ])
+                    (list (2:4-2:6) [
+                        (item (2:4-2:6) [
+                            (paragraph (2:6-2:6) [
+                                (text (2:6-2:6) "b")
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+            (html_block (4:1-4:5) "<div>\n")
         ])
     );
 }

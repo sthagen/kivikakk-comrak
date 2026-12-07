@@ -266,10 +266,7 @@ fn echaw4() {
         "-@&UnderBar;.e--",
         (document (1:1-1:16) [
             (paragraph (1:1-1:16) [
-                (link (1:1-1:14) "mailto:-@_.e" [
-                    (text (1:1-1:14) "-@_.e")
-                ])
-                (text (1:15-1:16) "–")  // en-dash
+                (text (1:1-1:16) "-@_.e–")
             ])
         ])
     );
@@ -316,9 +313,7 @@ fn echaw7() {
         "&#65;i@i.a",
         (document (1:1-1:10) [
             (paragraph (1:1-1:10) [
-                (link (1:1-1:10) "mailto:Ai@i.a" [
-                    (text (1:1-1:10) "Ai@i.a")
-                ])
+                (text (1:1-1:10) "Ai@i.a")
             ])
         ])
     );
@@ -353,7 +348,11 @@ fn echaw9() {
         "-\t[ ]&NewLine;",
         (document (1:1-1:14) [
             (list (1:1-1:14) [
-                (taskitem (1:1-1:14))
+                (item (1:1-1:14) [
+                    (paragraph (1:3-1:14) [
+                        (text (1:3-1:14) "[ ]\n")
+                    ])
+                ])
             ])
         ]),
     );
@@ -408,7 +407,7 @@ fn commonmark_table_of_fun() {
     opts.render.experimental_minimize_commonmark = true;
     commonmark(
         "\0I|-|\r-|-|\r\u{c}||~|||",
-        "| �I | - |\n| --- | --- |\n| &#12;\\||~\\|| |  |\n",
+        "| �I | - |\n| --- | --- |\n| &#12;\\|\\|~\\|\\| |  |\n",
         Some(&opts),
     );
 }
@@ -510,7 +509,7 @@ fn dont_try_this_at_home() {
         "\u{3}\n--\nT",
         (document (1:1-3:1) [
             (table (1:1-3:1) [
-                (table_row (1:1-1:1) [
+                (table_header (1:1-1:1) [
                     (table_cell (1:1-1:1) [
                         (text (1:1-1:1) "\u{3}")
                     ])

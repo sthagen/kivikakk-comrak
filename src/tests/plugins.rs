@@ -1,8 +1,9 @@
+use pretty_assertions::assert_eq;
 use std::borrow::Cow;
 
-use crate::{
-    adapters::{CodefenceRendererAdapter, HeadingAdapter, HeadingMeta, SyntaxHighlighterAdapter},
-    nodes::Sourcepos,
+use crate::adapters::{
+    CodefenceMeta, CodefenceRendererAdapter, HeadingAdapter, HeadingMeta, SyntaxHighlightMeta,
+    SyntaxHighlighterAdapter,
 };
 
 use super::*;
@@ -15,16 +16,18 @@ fn syntax_highlighter_plugin() {
         fn write_highlighted(
             &self,
             output: &mut dyn std::fmt::Write,
-            lang: Option<&str>,
-            code: &str,
+            highlight: &SyntaxHighlightMeta<'_>,
         ) -> std::fmt::Result {
-            write!(output, "<!--{}--><span>{}</span>", lang.unwrap(), code)
+            let lang = highlight.lang;
+            let code = highlight.code;
+            write!(output, "<!--{}--><span>{}</span>", lang, code)
         }
 
         fn write_pre_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "pre", attributes)
         }
@@ -32,7 +35,8 @@ fn syntax_highlighter_plugin() {
         fn write_code_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "code", attributes)
         }
@@ -49,6 +53,57 @@ fn syntax_highlighter_plugin() {
     plugins.render.codefence_syntax_highlighter = Some(&adapter);
 
     html_plugins(input, expected, &plugins);
+    html_plugins(
+        concat!("```\n", "plain\n", "```\n"),
+        "<pre><code><!----><span>plain\n</span></code></pre>\n",
+        &plugins,
+    );
+}
+
+#[test]
+fn syntax_highlighter_tags_receive_meta() {
+    struct MockAdapter;
+
+    impl SyntaxHighlighterAdapter for MockAdapter {
+        fn write_highlighted(
+            &self,
+            output: &mut dyn std::fmt::Write,
+            highlight: &SyntaxHighlightMeta<'_>,
+        ) -> std::fmt::Result {
+            output.write_str(highlight.code)
+        }
+
+        fn write_pre_tag(
+            &self,
+            output: &mut dyn std::fmt::Write,
+            highlight: &SyntaxHighlightMeta<'_>,
+            _attributes: BTreeMap<&str, Cow<str>>,
+        ) -> std::fmt::Result {
+            write!(
+                output,
+                "<pre data-pre=\"{}|{}\">",
+                highlight.lang, highlight.meta
+            )
+        }
+
+        fn write_code_tag(
+            &self,
+            output: &mut dyn std::fmt::Write,
+            highlight: &SyntaxHighlightMeta<'_>,
+            _attributes: BTreeMap<&str, Cow<str>>,
+        ) -> std::fmt::Result {
+            write!(output, "<code data-code=\"{}\">", highlight.lang)
+        }
+    }
+
+    let mut plugins = options::Plugins::default();
+    plugins.render.codefence_syntax_highlighter = Some(&MockAdapter);
+
+    html_plugins(
+        concat!("``` rust yum\n", "x\n", "```\n"),
+        "<pre data-pre=\"rust|yum\"><code data-code=\"rust\">x\n</code></pre>\n",
+        &plugins,
+    );
 }
 
 #[test]
@@ -59,11 +114,11 @@ fn language_specific_codefence_renderer_plugin() {
         fn write(
             &self,
             output: &mut dyn std::fmt::Write,
-            lang: &str,
-            meta: &str,
-            code: &str,
-            _sourcepos: Option<Sourcepos>,
+            codefence: &CodefenceMeta<'_>,
         ) -> std::fmt::Result {
+            let lang = codefence.lang;
+            let meta = codefence.meta;
+            let code = codefence.code;
             writeln!(
                 output,
                 "<figure class=\"{lang}\" data-meta=\"{meta}\">{code}</figure>"
@@ -93,11 +148,9 @@ fn language_specific_codefence_renderer_precedes_highlighter() {
         fn write(
             &self,
             output: &mut dyn std::fmt::Write,
-            _lang: &str,
-            _meta: &str,
-            code: &str,
-            _sourcepos: Option<Sourcepos>,
+            codefence: &CodefenceMeta<'_>,
         ) -> std::fmt::Result {
+            let code = codefence.code;
             writeln!(output, "<div>{code}</div>")
         }
     }
@@ -106,16 +159,17 @@ fn language_specific_codefence_renderer_precedes_highlighter() {
         fn write_highlighted(
             &self,
             output: &mut dyn std::fmt::Write,
-            _lang: Option<&str>,
-            code: &str,
+            highlight: &SyntaxHighlightMeta<'_>,
         ) -> std::fmt::Result {
+            let code = highlight.code;
             write!(output, "<span>{code}</span>")
         }
 
         fn write_pre_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "pre", attributes)
         }
@@ -123,7 +177,8 @@ fn language_specific_codefence_renderer_precedes_highlighter() {
         fn write_code_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "code", attributes)
         }
@@ -152,12 +207,12 @@ fn language_specific_codefence_renderer_receives_sourcepos() {
         fn write(
             &self,
             output: &mut dyn std::fmt::Write,
-            _lang: &str,
-            _meta: &str,
-            code: &str,
-            sourcepos: Option<Sourcepos>,
+            codefence: &CodefenceMeta<'_>,
         ) -> std::fmt::Result {
-            let sourcepos = sourcepos.expect("sourcepos should be passed to adapter");
+            let code = codefence.code;
+            let sourcepos = codefence
+                .sourcepos
+                .expect("sourcepos should be passed to adapter");
             writeln!(
                 output,
                 "<figure data-sourcepos=\"{sourcepos}\">{code}</figure>"
@@ -193,10 +248,7 @@ fn syntax_highlighter_still_handles_unmatched_codefence_renderer() {
         fn write(
             &self,
             output: &mut dyn std::fmt::Write,
-            _lang: &str,
-            _meta: &str,
-            _code: &str,
-            _sourcepos: Option<Sourcepos>,
+            _codefence: &CodefenceMeta<'_>,
         ) -> std::fmt::Result {
             output.write_str("<div>should-not-run</div>\n")
         }
@@ -206,16 +258,18 @@ fn syntax_highlighter_still_handles_unmatched_codefence_renderer() {
         fn write_highlighted(
             &self,
             output: &mut dyn std::fmt::Write,
-            lang: Option<&str>,
-            code: &str,
+            highlight: &SyntaxHighlightMeta<'_>,
         ) -> std::fmt::Result {
-            write!(output, "<!--{}--><span>{code}</span>", lang.unwrap())
+            let lang = highlight.lang;
+            let code = highlight.code;
+            write!(output, "<!--{}--><span>{code}</span>", lang)
         }
 
         fn write_pre_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "pre", attributes)
         }
@@ -223,7 +277,8 @@ fn syntax_highlighter_still_handles_unmatched_codefence_renderer() {
         fn write_code_tag(
             &self,
             output: &mut dyn std::fmt::Write,
-            attributes: HashMap<&'static str, Cow<str>>,
+            _highlight: &SyntaxHighlightMeta<'_>,
+            attributes: BTreeMap<&str, Cow<str>>,
         ) -> std::fmt::Result {
             html::write_opening_tag(output, "code", attributes)
         }
@@ -247,27 +302,21 @@ fn syntax_highlighter_still_handles_unmatched_codefence_renderer() {
     html_plugins(input, expected, &plugins);
 }
 
-#[test]
-fn math_codefence_renderer_is_not_overridden_by_custom_renderer() {
-    struct MathAdapter;
+struct MathAdapter;
 
-    impl CodefenceRendererAdapter for MathAdapter {
-        fn write(
-            &self,
-            output: &mut dyn std::fmt::Write,
-            _lang: &str,
-            _meta: &str,
-            _code: &str,
-            _sourcepos: Option<Sourcepos>,
-        ) -> std::fmt::Result {
-            output.write_str("<div>custom-math</div>\n")
-        }
+impl CodefenceRendererAdapter for MathAdapter {
+    fn write(
+        &self,
+        output: &mut dyn std::fmt::Write,
+        _codefence: &CodefenceMeta<'_>,
+    ) -> std::fmt::Result {
+        output.write_str("<div>custom-math</div>\n")
     }
+}
 
-    let input = concat!("```math\n", "x^2\n", "```\n");
-    let expected =
-        "<pre><code class=\"language-math\" data-math-style=\"display\">x^2\n</code></pre>\n";
-
+fn math_codefence(math_code: bool) -> String {
+    let mut options = Options::default();
+    options.extension.math_code = math_code;
     let mut plugins = options::Plugins::default();
     let adapter = MathAdapter;
     plugins
@@ -275,7 +324,24 @@ fn math_codefence_renderer_is_not_overridden_by_custom_renderer() {
         .codefence_renderers
         .insert("math".to_string(), &adapter);
 
-    html_plugins(input, expected, &plugins);
+    let arena = Arena::new();
+    let root = parse_document(&arena, "```math\nx^2\n```\n", &options);
+    let mut output = String::new();
+    html::format_document_with_plugins(root, &options, &mut output, &plugins).unwrap();
+    output
+}
+
+#[test]
+fn math_codefence_renderer_is_not_overridden_by_custom_renderer() {
+    assert_eq!(
+        math_codefence(true),
+        "<pre><code class=\"language-math\" data-math-style=\"display\">x^2\n</code></pre>\n"
+    );
+}
+
+#[test]
+fn math_codefence_uses_custom_renderer_without_math_code() {
+    assert_eq!(math_codefence(false), "<div>custom-math</div>\n");
 }
 
 #[test]
@@ -286,10 +352,7 @@ fn empty_info_codefence_does_not_use_custom_renderer() {
         fn write(
             &self,
             output: &mut dyn std::fmt::Write,
-            _lang: &str,
-            _meta: &str,
-            _code: &str,
-            _sourcepos: Option<Sourcepos>,
+            _codefence: &CodefenceMeta<'_>,
         ) -> std::fmt::Result {
             output.write_str("<div>should-not-run</div>\n")
         }
@@ -309,6 +372,50 @@ fn empty_info_codefence_does_not_use_custom_renderer() {
 }
 
 #[test]
+fn heading_adapter_receives_sourcepos() {
+    struct MockAdapter;
+
+    impl HeadingAdapter for MockAdapter {
+        fn enter(
+            &self,
+            output: &mut dyn std::fmt::Write,
+            heading: &HeadingMeta,
+        ) -> std::fmt::Result {
+            write!(
+                output,
+                "<h{} data-enter=\"{}\">",
+                heading.level,
+                heading.sourcepos.unwrap()
+            )
+        }
+
+        fn exit(
+            &self,
+            output: &mut dyn std::fmt::Write,
+            heading: &HeadingMeta,
+        ) -> std::fmt::Result {
+            write!(
+                output,
+                "</h{}><!-- {} -->",
+                heading.level,
+                heading.sourcepos.unwrap()
+            )
+        }
+    }
+
+    let mut plugins = options::Plugins::default();
+    let adapter = MockAdapter;
+    plugins.render.heading_adapter = Some(&adapter);
+    let mut options = Options::default();
+    options.render.sourcepos = true;
+
+    assert_eq!(
+        markdown_to_html_with_plugins("text\n\n## Heading\n", &options, &plugins),
+        "<p data-sourcepos=\"1:1-1:4\">text</p>\n<h2 data-enter=\"3:1-3:10\">Heading</h2><!-- 3:1-3:10 -->"
+    );
+}
+
+#[test]
 fn heading_adapter_plugin() {
     struct MockAdapter;
 
@@ -317,7 +424,6 @@ fn heading_adapter_plugin() {
             &self,
             output: &mut dyn std::fmt::Write,
             heading: &HeadingMeta,
-            _sourcepos: Option<Sourcepos>,
         ) -> std::fmt::Result {
             write!(output, "<h{} data-heading=\"true\">", heading.level + 1)
         }
@@ -367,7 +473,6 @@ fn heading_adapter_plugin_deep_nesting() {
             &self,
             output: &mut dyn std::fmt::Write,
             heading: &HeadingMeta,
-            _sourcepos: Option<Sourcepos>,
         ) -> std::fmt::Result {
             write!(output, "<h{} data-heading=\"true\">", heading.level)
         }
@@ -476,4 +581,32 @@ fn syntect_plugin_with_prefixed_css_classes() {
     plugins.render.codefence_syntax_highlighter = Some(&adapter);
 
     html_plugins(input, expected, &plugins);
+}
+
+#[test]
+#[cfg(feature = "syntect")]
+fn syntect_plugin_keeps_pre_attributes() {
+    let mut options = Options::default();
+    options.render.github_pre_lang = true;
+    options.render.full_info_string = true;
+    options.render.sourcepos = true;
+    let input = "```rust title=x\nfn main() {}\n```\n";
+
+    let cases = [
+        (
+            crate::plugins::syntect::SyntectAdapter::new(None),
+            "<pre class=\"syntax-highlighting\" data-meta=\"title=x\" data-sourcepos=\"1:1-3:3\" lang=\"rust\"><code>",
+        ),
+        (
+            crate::plugins::syntect::SyntectAdapter::new(Some("base16-ocean.dark")),
+            "<pre data-meta=\"title=x\" data-sourcepos=\"1:1-3:3\" lang=\"rust\" style=\"background-color:#2b303b;\"><code>",
+        ),
+    ];
+
+    for (adapter, expected_prefix) in &cases {
+        let mut plugins = options::Plugins::default();
+        plugins.render.codefence_syntax_highlighter = Some(adapter);
+        let html = crate::markdown_to_html_with_plugins(input, &options, &plugins);
+        assert!(html.starts_with(expected_prefix), "{html}");
+    }
 }

@@ -87,6 +87,26 @@ fn sourcepos_in_list() {
 }
 
 #[test]
+fn multiline_list_contents_finalized_on_close() {
+    html_opts!(
+        [extension.alerts, extension.multiline_block_quotes],
+        concat!(">>> [!note]\n", "- ```rust\n", "  code\n", ">>>\n"),
+        concat!(
+            "<div class=\"markdown-alert markdown-alert-note\">\n",
+            "<p class=\"markdown-alert-title\">Note</p>\n",
+            "<ul>\n",
+            "<li>\n",
+            "<pre><code class=\"language-rust\">code\n",
+            "</code></pre>\n",
+            "</li>\n",
+            "</ul>\n",
+            "</div>\n",
+        ),
+        no_roundtrip,
+    );
+}
+
+#[test]
 fn sourcepos_multiline() {
     assert_ast_match!(
         [extension.alerts, extension.multiline_block_quotes],
@@ -94,7 +114,7 @@ fn sourcepos_multiline() {
         "Pay attention\n"
         ">>>\n",
         (document (1:1-3:3) [
-            (alert (1:1-2:13) [
+            (alert (1:1-3:3) [
                 (paragraph (2:1-2:13) [
                     (text (2:1-2:13) "Pay attention")
                 ])
@@ -119,5 +139,94 @@ fn surprise_eof() {
         (document (1:1-1:9) [
             (alert (1:1-1:9))
         ])
+    );
+}
+
+#[test]
+fn marker_spacing_follows_block_quotes() {
+    html_opts!(
+        [extension.alerts],
+        concat!(
+            ">[!note]\n",
+            "> a\n",
+            "\n",
+            ">  [!tip]\n",
+            "> b\n",
+            "\n",
+            ">\t[!important]\n",
+            "> c\n",
+            "\n",
+            ">    [!warning]\n",
+            "> d\n",
+            "\n",
+            ">     [!caution]\n",
+            "> e\n",
+        ),
+        concat!(
+            "<div class=\"markdown-alert markdown-alert-note\">\n",
+            "<p class=\"markdown-alert-title\">Note</p>\n",
+            "<p>a</p>\n",
+            "</div>\n",
+            "<div class=\"markdown-alert markdown-alert-tip\">\n",
+            "<p class=\"markdown-alert-title\">Tip</p>\n",
+            "<p>b</p>\n",
+            "</div>\n",
+            "<div class=\"markdown-alert markdown-alert-important\">\n",
+            "<p class=\"markdown-alert-title\">Important</p>\n",
+            "<p>c</p>\n",
+            "</div>\n",
+            "<div class=\"markdown-alert markdown-alert-warning\">\n",
+            "<p class=\"markdown-alert-title\">Warning</p>\n",
+            "<p>d</p>\n",
+            "</div>\n",
+            "<blockquote>\n",
+            "<pre><code>[!caution]\n",
+            "</code></pre>\n",
+            "<p>e</p>\n",
+            "</blockquote>\n",
+        ),
+    );
+}
+
+#[test]
+fn multiline_marker_spacing() {
+    html_opts!(
+        [extension.alerts, extension.multiline_block_quotes],
+        concat!(
+            ">>>[!note]\n",
+            "a\n",
+            ">>>\n",
+            "\n",
+            ">>>  [!tip] T\n",
+            "b\n",
+            ">>>\n"
+        ),
+        concat!(
+            "<div class=\"markdown-alert markdown-alert-note\">\n",
+            "<p class=\"markdown-alert-title\">Note</p>\n",
+            "<p>a</p>\n",
+            "</div>\n",
+            "<div class=\"markdown-alert markdown-alert-tip\">\n",
+            "<p class=\"markdown-alert-title\">T</p>\n",
+            "<p>b</p>\n",
+            "</div>\n",
+        ),
+    );
+}
+
+#[test]
+fn title_escapes_roundtrip() {
+    html_opts!(
+        [extension.alerts],
+        concat!(
+            "> [!note] a \\\\* b \\* c &amp;lt; d \\\\[ e & f\n",
+            "> x\n"
+        ),
+        concat!(
+            "<div class=\"markdown-alert markdown-alert-note\">\n",
+            "<p class=\"markdown-alert-title\">a \\* b * c &amp;lt; d \\[ e &amp; f</p>\n",
+            "<p>x</p>\n",
+            "</div>\n",
+        ),
     );
 }

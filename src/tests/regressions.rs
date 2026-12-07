@@ -1,4 +1,5 @@
 use super::*;
+use ntest::test_case;
 
 #[test]
 fn pointy_brace() {
@@ -278,6 +279,31 @@ fn sourcepos_newline_kinds() {
     );
 }
 
+#[test_case("```\na\nb\n```\n", "<pre><code>a\nb\n</code></pre>\n")]
+#[test_case(
+    "``` a\nb\n```\n",
+    "<pre><code class=\"language-a\">b\n</code></pre>\n"
+)]
+#[test_case("    a\n    b\n", "<pre><code>a\nb\n</code></pre>\n")]
+#[test_case(
+    "> ```\n> a\n> ```\n",
+    "<blockquote>\n<pre><code>a\n</code></pre>\n</blockquote>\n"
+)]
+#[test_case("`a\nb`\n", "<p><code>a b</code></p>\n")]
+#[test_case("<div>\na\n</div>\n", "<div>\na\n</div>\n")]
+#[test_case("<!--\na\n-->\n", "<!--\na\n-->\n")]
+#[test_case("x <span\nid=\"a\">\n", "<p>x <span\nid=\"a\"></p>\n")]
+#[test_case("[a](/u \"t\nu\")\n", "<p><a href=\"/u\" title=\"t\nu\">a</a></p>\n")]
+#[test_case(
+    "[a]: /u \"t\nu\"\n\n[a]\n",
+    "<p><a href=\"/u\" title=\"t\nu\">a</a></p>\n"
+)]
+fn literal_line_endings(markdown: &str, expected: &str) {
+    for eol in ["\n", "\r\n", "\r"] {
+        html_opts!([render.r#unsafe], &markdown.replace('\n', eol), expected);
+    }
+}
+
 #[test]
 fn hex_entity_digit_limit() {
     // 6 hex digits: valid
@@ -288,6 +314,14 @@ fn hex_entity_digit_limit() {
 
     // 7 decimal digits: valid (decimal 100 = 'd')
     html("&#0000100;\n", "<p>d</p>\n");
+}
+
+#[test]
+fn utf16_surrogate_range_entity_boundary() {
+    html("&#xDFFE;\n", "<p>\u{FFFD}</p>\n");
+    html("&#xDFFF;\n", "<p>\u{FFFD}</p>\n");
+    html("&#xE000;\n", "<p>\u{E000}</p>\n");
+    html("&#xE001;\n", "<p>\u{E001}</p>\n");
 }
 
 #[test]
@@ -322,4 +356,18 @@ fn tab_indented_fence_in_block_quote_keeps_columns() {
             "</blockquote>\n"
         ),
     );
+}
+
+#[test_case("1.", "<ol>\n<li></li>\n</ol>\n")]
+#[test_case("1)", "<ol>\n<li></li>\n</ol>\n")]
+#[test_case("1. a\n2.", "<ol>\n<li>a</li>\n<li></li>\n</ol>\n")]
+#[test_case("1. a\n\n2.", "<ol>\n<li>\n<p>a</p>\n</li>\n<li></li>\n</ol>\n")]
+#[test_case(
+    "> 1. a\n> 2.",
+    "<blockquote>\n<ol>\n<li>a</li>\n<li></li>\n</ol>\n</blockquote>\n"
+)]
+#[test_case("foo\n1.", "<p>foo\n1.</p>\n")]
+#[test_case("- a\n  1.", "<ul>\n<li>a\n1.</li>\n</ul>\n")]
+fn empty_ordered_item_at_end_of_input(markdown: &str, expected: &str) {
+    html(markdown, expected);
 }

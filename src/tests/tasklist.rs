@@ -233,13 +233,11 @@ fn tasklist_in_table() {
             "</thead>\n",
             "<tbody>\n",
             "<tr data-sourcepos=\"3:1-3:14\">\n",
-            "<td data-sourcepos=\"3:2-3:6\">\n",
-            "<input type=\"checkbox\" data-sourcepos=\"3:3-3:5\" disabled=\"\" /> </td>\n",
+            "<td data-sourcepos=\"3:2-3:6\"><input type=\"checkbox\" data-sourcepos=\"3:3-3:5\" disabled=\"\" /> </td>\n",
             "<td data-sourcepos=\"3:8-3:13\">Rell</td>\n",
             "</tr>\n",
             "<tr data-sourcepos=\"4:1-4:14\">\n",
-            "<td data-sourcepos=\"4:2-4:6\">\n",
-            "<input type=\"checkbox\" data-sourcepos=\"4:3-4:5\" checked=\"\" disabled=\"\" /> </td>\n",
+            "<td data-sourcepos=\"4:2-4:6\"><input type=\"checkbox\" data-sourcepos=\"4:3-4:5\" checked=\"\" disabled=\"\" /> </td>\n",
             "<td data-sourcepos=\"4:8-4:13\">Kai</td>\n",
             "</tr>\n",
             "</tbody>\n",
@@ -272,13 +270,11 @@ fn tasklist_in_table() {
             "</thead>\n",
             "<tbody>\n",
             "<tr data-sourcepos=\"3:1-3:18\">\n",
-            "<td data-sourcepos=\"3:2-3:10\">\n",
-            "<input type=\"checkbox\" data-sourcepos=\"3:3-3:5\" checked=\"\" disabled=\"\" /> </td>\n",
+            "<td data-sourcepos=\"3:2-3:10\"><input type=\"checkbox\" data-sourcepos=\"3:3-3:5\" checked=\"\" disabled=\"\" /> </td>\n",
             "<td data-sourcepos=\"3:12-3:17\">Rell</td>\n",
             "</tr>\n",
             "<tr data-sourcepos=\"4:1-4:18\">\n",
-            "<td data-sourcepos=\"4:2-4:10\">\n",
-            "<input type=\"checkbox\" data-sourcepos=\"4:3-4:5\" checked=\"\" disabled=\"\" /> </td>\n",
+            "<td data-sourcepos=\"4:2-4:10\"><input type=\"checkbox\" data-sourcepos=\"4:3-4:5\" checked=\"\" disabled=\"\" /> </td>\n",
             "<td data-sourcepos=\"4:12-4:17\">Kai</td>\n",
             "</tr>\n",
             "<tr data-sourcepos=\"5:1-5:18\">\n",
@@ -558,6 +554,133 @@ fn tasklist_symbol_sourcepos() {
             (5, 16, 5, 16).into(),
             (7, 4, 7, 4).into()
         ]
+    );
+}
+
+#[test]
+fn tasklist_marker_is_literal() {
+    html_opts!(
+        [
+            extension.tasklist,
+            extension.table,
+            parse.relaxed_tasklist_matching,
+            parse.tasklist_in_table,
+            parse.smart
+        ],
+        concat!(
+            "- [\"] a\n",
+            "- [&amp;] b\n",
+            "- [&#x3042;] c\n",
+            "- &#91;x] d\n",
+            "- [x&#93; e\n",
+            "- [x]&#32;f\n",
+            "- [あ] g\n",
+            "\n",
+            "| a | b |\n",
+            "| --- | --- |\n",
+            "| &#91;x] | [x] |\n",
+        ),
+        concat!(
+            "<ul>\n",
+            "<li>[”] a</li>\n",
+            "<li>[&amp;] b</li>\n",
+            "<li>[あ] c</li>\n",
+            "<li>[x] d</li>\n",
+            "<li>[x] e</li>\n",
+            "<li>[x] f</li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> g</li>\n",
+            "</ul>\n",
+            "<table>\n",
+            "<thead>\n",
+            "<tr>\n",
+            "<th>a</th>\n",
+            "<th>b</th>\n",
+            "</tr>\n",
+            "</thead>\n",
+            "<tbody>\n",
+            "<tr>\n",
+            "<td>[x]</td>\n",
+            "<td><input type=\"checkbox\" checked=\"\" disabled=\"\" /> </td>\n",
+            "</tr>\n",
+            "</tbody>\n",
+            "</table>\n",
+        ),
+    );
+}
+
+#[test]
+fn tasklist_marker_not_after_entity_space() {
+    html_opts!(
+        [extension.tasklist],
+        "- &#32;[x] a\n",
+        "<ul>\n<li> [x] a</li>\n</ul>\n",
+        no_roundtrip,
+    );
+}
+
+#[test]
+fn tasklist_marker_followed_by_space_or_tab_only() {
+    html_opts!(
+        [extension.tasklist],
+        "- [x] a\n- [x]\tb\n- [x]\u{b}c\n- [x]\u{c}d\n",
+        concat!(
+            "<ul>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> a</li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> b</li>\n",
+            "<li>[x]\u{b}c</li>\n",
+            "<li>[x]\u{c}d</li>\n",
+            "</ul>\n",
+        ),
+    );
+}
+
+#[test]
+fn tasklist_marker_followed_by_inline() {
+    html_opts!(
+        [extension.tasklist, extension.strikethrough, render.r#unsafe],
+        concat!(
+            "- [x]*a*\n",
+            "- [x]`b`\n",
+            "- [x]<b>c</b>\n",
+            "- [x]~~d~~\n",
+            "- [x] *e*\n",
+            "- [x]\n",
+            "  f\n",
+            "- [x]  \n",
+            "  g\n",
+            "- [x]\\\n",
+            "  h\n",
+            "- [x]\n",
+        ),
+        concat!(
+            "<ul>\n",
+            "<li>[x]<em>a</em></li>\n",
+            "<li>[x]<code>b</code></li>\n",
+            "<li>[x]<b>c</b></li>\n",
+            "<li>[x]<del>d</del></li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <em>e</em></li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> \nf</li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <br />\ng</li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <br />\nh</li>\n",
+            "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> </li>\n",
+            "</ul>\n",
+        ),
+    );
+}
+
+#[test]
+fn tasklist_marker_after_email_autolink_with_smart_punctuation() {
+    assert_ast_match!(
+        [extension.tasklist, extension.autolink, parse.smart],
+        "a@b.cd [ ] ''\n",
+        (document (1:1-1:13) [
+            (paragraph (1:1-1:13) [
+                (link (1:1-1:6) "mailto:a@b.cd" [
+                    (text (1:1-1:6) "a@b.cd")
+                ])
+                (text (1:7-1:13) " [ ] \u{2018}\u{2019}")
+            ])
+        ])
     );
 }
 

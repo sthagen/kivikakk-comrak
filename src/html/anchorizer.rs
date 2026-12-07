@@ -18,18 +18,24 @@ use std::collections::{HashMap, HashSet};
 /// // Second "stuff" has "-1" appended to make it unique.
 /// assert_eq!("stuff-1", anchorizer.anchorize("Stuff"));
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct Anchorizer {
     ids: HashSet<String>,
     next_suffix: HashMap<String, usize>,
 }
 
+impl Default for Anchorizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Anchorizer {
     /// Construct a new anchorizer.
     pub fn new() -> Self {
         Anchorizer {
-            ids: HashSet::new(),
+            ids: HashSet::from([String::new()]),
             next_suffix: HashMap::new(),
         }
     }
@@ -79,5 +85,9 @@ impl Anchorizer {
         self.ids.insert(chosen.clone());
         self.next_suffix.insert(id, uniq + 1);
         chosen
+    }
+
+    pub(crate) fn reserve(&mut self, id: String) {
+        self.ids.insert(id);
     }
 }

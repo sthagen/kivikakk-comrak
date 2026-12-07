@@ -2,10 +2,13 @@ mod cjk;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
+use std::ops::Range;
 use std::str;
 use std::{mem, ptr};
 
+use memchr_n::{ByteSet, MemchrN};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -14,18 +17,21 @@ use crate::ctype::{isdigit, ispunct, isspace};
 use crate::entity;
 use crate::matchers::{backslash_matcher, backtick_matcher, dollar_matcher};
 use crate::nodes::{
-    Ast, Node, NodeCode, NodeFootnoteDefinition, NodeFootnoteReference, NodeLink, NodeMath,
-    NodeValue, NodeWikiLink, Sourcepos,
+    Ast, LineColumn, Node, NodeCode, NodeComment, NodeEmph, NodeFootnoteDefinition,
+    NodeFootnoteReference, NodeLink, NodeMath, NodeStrikethrough, NodeStrong, NodeValue,
+    NodeWikiLink, Sourcepos,
 };
 #[cfg(feature = "attributes")]
 use crate::parser::attributes;
 use crate::parser::inlines::cjk::FlankingCheckHelper;
 use crate::parser::options::{BrokenLinkReference, WikiLinksMode};
+#[cfg(feature = "phoenix_heex")]
+use crate::parser::phoenix_heex;
 #[cfg(feature = "shortcodes")]
-use crate::parser::shortcodes::NodeShortCode;
-use crate::parser::{AutolinkType, Options, ResolvedReference, autolink};
+use crate::parser::shortcodes::{self, NodeShortCode};
+use crate::parser::{AutolinkType, Cancellation, Options, ResolvedReference, autolink};
 use crate::scanners;
-use crate::strings::{self, Case, count_newlines, is_blank};
+use crate::strings::{self, Case, count_newlines, is_blank_to_line_end};
 
 const MAXBACKTICKS: usize = 80;
 const MAX_LINK_LABEL_LENGTH: usize = 1000;
@@ -33,78 +39,66 @@ const MAX_MATH_DOLLARS: usize = 2;
 const MAX_INLINE_FOOTNOTE_DEPTH: usize = 5;
 
 pub(crate) struct ByteTables {
-    pub(crate) special: [bool; 256],
+    pub(crate) special: MemchrN,
     pub(crate) skip: [bool; 256],
-    pub(crate) emph: [bool; 256],
     pub(crate) colon_needs_slashes: bool,
 }
 
 impl ByteTables {
     pub(crate) fn new(options: &Options) -> Self {
-        let mut t = ByteTables {
-            special: [false; 256],
-            skip: [false; 256],
-            emph: [false; 256],
-            colon_needs_slashes: false,
-        };
-        for &b in b"\n\r_*\"`\\&<[]!" {
-            t.special[b as usize] = true;
-        }
+        let mut special = ByteSet::from_bytes(b"\n_*\"`\\&<[]!");
+        let mut skip = [false; 256];
+        let mut colon_needs_slashes = false;
         if options.extension.math_dollars || options.extension.math_code {
-            t.special[b'$' as usize] = true;
+            special.add(b'$');
         }
         if options.parse.smart {
-            for &b in b"\"'.->" {
-                t.special[b as usize] = true;
-            }
+            special.add_all(b"\"'.->");
         }
         if options.extension.autolink {
-            t.special[b':' as usize] = true;
-            t.special[b'w' as usize] = true;
-            t.colon_needs_slashes = true;
+            special.add(b':');
+            special.add(b'w');
+            colon_needs_slashes = true;
         }
         if options.extension.strikethrough || options.extension.subscript {
-            t.special[b'~' as usize] = true;
-            t.skip[b'~' as usize] = true;
-            t.emph[b'~' as usize] = true;
+            special.add(b'~');
+            skip[b'~' as usize] = true;
         }
         if options.extension.highlight {
-            t.special[b'=' as usize] = true;
-            t.skip[b'=' as usize] = true;
-            t.emph[b'=' as usize] = true;
+            special.add(b'=');
+            skip[b'=' as usize] = true;
+        }
+        if options.extension.ofm_comments {
+            special.add(b'%');
         }
         if options.extension.insert {
-            t.special[b'+' as usize] = true;
-            t.skip[b'+' as usize] = true;
-            t.emph[b'+' as usize] = true;
+            special.add(b'+');
+            skip[b'+' as usize] = true;
         }
         if options.extension.superscript || options.extension.inline_footnotes {
-            t.special[b'^' as usize] = true;
-        }
-        if options.extension.superscript {
-            t.emph[b'^' as usize] = true;
+            special.add(b'^');
         }
         #[cfg(feature = "shortcodes")]
         if options.extension.shortcodes {
-            t.special[b':' as usize] = true;
-            t.colon_needs_slashes = false;
+            special.add(b':');
+            colon_needs_slashes = false;
         }
         if options.extension.underline {
-            t.special[b'_' as usize] = true;
+            special.add(b'_');
         }
         if options.extension.spoiler {
-            t.special[b'|' as usize] = true;
-            t.emph[b'|' as usize] = true;
+            special.add(b'|');
         }
         #[cfg(feature = "phoenix_heex")]
         if options.extension.phoenix_heex {
-            t.special[b'{' as usize] = true;
-            t.special[b'<' as usize] = true;
+            special.add(b'{');
+            special.add(b'<');
         }
-        for &b in b"*_" {
-            t.emph[b as usize] = true;
+        ByteTables {
+            special: MemchrN::from_byte_set(special),
+            skip,
+            colon_needs_slashes,
         }
-        t
     }
 }
 
@@ -121,14 +115,26 @@ pub struct Subject<'a: 'd, 'r, 'o, 'd, 'c, 'p> {
     flags: HtmlSkipFlags,
     pub refmap: &'r mut RefMap,
     tables: &'r ByteTables,
+    crlf_lines: &'r [usize],
     footnote_defs: &'p mut FootnoteDefs<'a>,
     delimiter_arena: &'d typed_arena::Arena<Delimiter<'a, 'd>>,
+    cancellation: &'r Cancellation<'o>,
     last_delimiter: Option<&'d Delimiter<'a, 'd>>,
     brackets: SmallVec<[Bracket<'a>; 8]>,
     pub backticks: [usize; MAXBACKTICKS + 1],
     pub scanned_for_backticks: bool,
     no_link_openers: bool,
     pub(crate) relaxed_autolink_dead_zone_end: usize,
+    pub(crate) autolink_extent: Range<usize>,
+    bracket_closers: Option<FxHashMap<usize, usize>>,
+    latex_math_no_closer_from: [usize; 2],
+    #[cfg(feature = "attributes")]
+    rejected_attribute_openers: attributes::RejectedOpeners,
+    #[cfg(feature = "phoenix_heex")]
+    heex_inline_ends: phoenix_heex::InlineEnds,
+    before_char_walk: Cell<(usize, usize)>,
+    two_before_char_walk: Cell<(usize, usize)>,
+    after_char_walk: Cell<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -147,8 +153,10 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         line: usize,
         refmap: &'r mut RefMap,
         tables: &'r ByteTables,
+        crlf_lines: &'r [usize],
         footnote_defs: &'p mut FootnoteDefs<'a>,
         delimiter_arena: &'d typed_arena::Arena<Delimiter<'a, 'd>>,
+        cancellation: &'r Cancellation<'o>,
         inline_footnote_depth: usize,
     ) -> Self {
         Subject {
@@ -164,14 +172,26 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             flags: HtmlSkipFlags::default(),
             refmap,
             tables,
+            crlf_lines,
             footnote_defs,
             delimiter_arena,
+            cancellation,
             last_delimiter: None,
             brackets: SmallVec::new(),
             backticks: [0; MAXBACKTICKS + 1],
             scanned_for_backticks: false,
             no_link_openers: true,
             relaxed_autolink_dead_zone_end: 0,
+            autolink_extent: 0..0,
+            bracket_closers: None,
+            latex_math_no_closer_from: [usize::MAX; 2],
+            #[cfg(feature = "attributes")]
+            rejected_attribute_openers: attributes::RejectedOpeners::default(),
+            #[cfg(feature = "phoenix_heex")]
+            heex_inline_ends: phoenix_heex::InlineEnds::default(),
+            before_char_walk: Cell::new((0, 0)),
+            two_before_char_walk: Cell::new((0, 0)),
+            after_char_walk: Cell::new((usize::MAX, 0)),
         }
     }
 
@@ -214,12 +234,13 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             NodeValue::Link(Box::new(NodeLink {
                 url: strings::clean_autolink(url, kind).into(),
                 title: String::new(),
+                reference: None,
             })),
             start_column,
             end_column,
         );
         inl.append(self.make_inline(
-            NodeValue::Text(entity::unescape_html(url).into_owned().into()),
+            NodeValue::Text(entity::unescape_html(url).into()),
             start_column + 1,
             end_column - 1,
         ));
@@ -244,7 +265,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         self.line_offset = line_offsets[adjusted_line];
 
         let new_inl: Option<Node<'a>> = match b {
-            b'\r' | b'\n' => Some(self.handle_newline()),
+            b'\n' => Some(self.handle_newline()),
             b'`' => Some(self.handle_backticks(line_offsets)),
             b'=' if self.options.extension.highlight => Some(self.handle_delim(b'=')),
             b'+' if self.options.extension.insert => Some(self.handle_delim(b'+')),
@@ -256,7 +277,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 let mut res = None;
 
                 if self.options.extension.phoenix_heex {
-                    res = self.handle_heex_inline_expression(line_offsets);
+                    res = self.handle_heex_inline(self.scanner.pos, line_offsets);
                 }
 
                 if res.is_none() {
@@ -314,11 +335,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
                 let mut wikilink_inl = None;
 
-                if self.options.extension.wikilinks().is_some()
-                    && self.brackets.is_empty()
-                    && self.peek_byte() == Some(b'[')
-                {
-                    wikilink_inl = self.handle_wikilink();
+                if self.options.extension.wikilinks().is_some() && self.peek_byte() == Some(b'[') {
+                    wikilink_inl = self.handle_wikilink(false, line_offsets);
                 }
 
                 if wikilink_inl.is_none() {
@@ -337,7 +355,19 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             b']' => self.handle_close_bracket(line_offsets),
             b'!' => {
                 self.scanner.pos += 1;
-                if self.peek_byte() == Some(b'[') && self.peek_byte_n(1) != Some(b'^') {
+
+                let mut wikilink_inl = None;
+                if self.options.extension.wikilinks().is_some()
+                    && !self.options.extension.wikilinks_ignore_embeds
+                    && self.peek_byte() == Some(b'[')
+                    && self.peek_byte_n(1) == Some(b'[')
+                {
+                    wikilink_inl = self.handle_wikilink(true, line_offsets);
+                }
+
+                if wikilink_inl.is_some() {
+                    wikilink_inl
+                } else if self.peek_byte() == Some(b'[') && self.peek_byte_n(1) != Some(b'^') {
                     self.scanner.pos += 1;
                     let inl = self.make_inline(
                         NodeValue::Text("![".into()),
@@ -364,8 +394,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                     && self.inline_footnote_depth < MAX_INLINE_FOOTNOTE_DEPTH
                     && self.peek_byte_n(1) == Some(b'[')
                 {
-                    self.handle_inline_footnote()
-                } else if self.options.extension.superscript && self.brackets.is_empty() {
+                    self.handle_inline_footnote(line_offsets)
+                } else if self.options.extension.superscript {
                     Some(self.handle_delim(b'^'))
                 } else {
                     // Just regular text
@@ -380,6 +410,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             b'$' => Some(self.handle_dollars(line_offsets)),
             b'>' if self.options.parse.smart => Some(self.handle_guillemet_close()),
             b'|' if self.options.extension.spoiler => Some(self.handle_delim(b'|')),
+            b'%' if self.options.extension.ofm_comments => Some(self.handle_ofm_comment()),
             _ => {
                 let mut endpos = self.find_special_char();
                 let startpos = self.scanner.pos;
@@ -393,7 +424,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                     self.input[startpos..endpos].into()
                 };
 
-                if self.peek_byte().is_some_and(strings::is_line_end_char) {
+                if self.peek_byte().is_some_and(strings::is_line_end_byte) {
                     let size_before = contents.len();
                     strings::rtrim_cow(&mut contents);
                     endpos -= size_before - contents.len();
@@ -420,23 +451,55 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         true
     }
 
+    fn handle_ofm_comment(&mut self) -> Node<'a> {
+        let range_start = self.scanner.pos;
+        self.scanner.pos += 1;
+        if self.peek_byte() == Some(b'%') {
+            let mut end_pos_opt = None;
+            for i in range_start + 2..self.input.len() - 1 {
+                if self.input.as_bytes()[i] == b'\n' {
+                    // Mismatched comment, treat as text
+                    break;
+                }
+
+                if self.input.as_bytes()[i] == b'%' && self.input.as_bytes()[i + 1] == b'%' {
+                    end_pos_opt = Some(i + 1);
+                    break;
+                }
+            }
+
+            if let Some(end_pos) = end_pos_opt {
+                let comment_content = &self.input[range_start + 2..end_pos - 1];
+                self.scanner.pos = end_pos + 1;
+                return self.make_inline(
+                    NodeValue::CommentInline(NodeComment {
+                        literal: comment_content.into(),
+                    }),
+                    range_start,
+                    end_pos,
+                );
+            }
+        }
+
+        self.make_inline(
+            NodeValue::Text("%".into()),
+            self.scanner.pos - 1,
+            self.scanner.pos - 1,
+        )
+    }
+
     fn handle_newline(&mut self) -> Node<'a> {
         let nlpos = self.scanner.pos;
-        if self.peek_byte() == Some(b'\r') {
-            self.scanner.pos += 1;
-        }
-        if self.peek_byte() == Some(b'\n') {
-            self.scanner.pos += 1;
-        }
-        assert_ne!(nlpos, self.scanner.pos);
+        self.scanner.pos += 1;
+        let eol_end = self.eol_end(nlpos);
 
         let inl = if nlpos > 1
             && self.input.as_bytes()[nlpos - 1] == b' '
             && self.input.as_bytes()[nlpos - 2] == b' '
         {
-            self.make_inline(NodeValue::LineBreak, nlpos - 2, self.scanner.pos - 1)
+            self.make_inline(NodeValue::LineBreak, nlpos - 2, eol_end)
         } else {
-            self.make_inline(NodeValue::SoftBreak, nlpos, self.scanner.pos - 1)
+            self.make_inline(NodeValue::SoftBreak, nlpos, eol_end)
         };
         self.line += 1;
         self.column_offset = -(self.scanner.pos as isize);
@@ -508,8 +571,9 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             );
             inl.append(inline_text);
             inl
-        } else if !self.eof() && self.skip_line_end() {
-            let inl = self.make_inline(NodeValue::LineBreak, startpos, self.scanner.pos - 1);
+        } else if self.peek_byte() == Some(b'\n') {
+            self.scanner.pos += 1;
+            let inl = self.make_inline(NodeValue::LineBreak, startpos, self.eol_end(startpos + 1));
             self.line += 1;
             self.column_offset = -(self.scanner.pos as isize);
             self.skip_spaces();
@@ -561,19 +625,20 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
     }
 
     fn handle_entity(&mut self) -> Node<'a> {
-        self.scanner.pos += 1;
-
         match entity::unescape(&self.input[self.scanner.pos..]) {
-            None => self.make_inline(
-                NodeValue::Text("&".into()),
-                self.scanner.pos - 1,
-                self.scanner.pos - 1,
-            ),
+            None => {
+                self.scanner.pos += 1;
+                self.make_inline(
+                    NodeValue::Text("&".into()),
+                    self.scanner.pos - 1,
+                    self.scanner.pos - 1,
+                )
+            }
             Some((entity, len)) => {
                 self.scanner.pos += len;
                 self.make_inline(
                     NodeValue::Text(entity),
-                    self.scanner.pos - 1 - len,
+                    self.scanner.pos - len,
                     self.scanner.pos - 1,
                 )
             }
@@ -593,18 +658,10 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         }
 
         #[cfg(feature = "phoenix_heex")]
-        if self.options.extension.phoenix_heex {
-            let scanners = [
-                scanners::phoenix_directive,
-                strings::phoenix_inline_tag,
-                scanners::phoenix_closing_tag,
-            ];
-
-            for scanner in scanners {
-                if let Some(inl) = self.make_heex_inline(scanner, parent_line_offsets) {
-                    return inl;
-                }
-            }
+        if self.options.extension.phoenix_heex
+            && let Some(inl) = self.handle_heex_inline(self.scanner.pos - 1, parent_line_offsets)
+        {
+            return inl;
         }
 
         if let Some(matchlen) = scanners::autolink_uri(&self.input[self.scanner.pos..]) {
@@ -780,16 +837,19 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
     #[cfg(feature = "shortcodes")]
     fn handle_shortcodes_colon(&mut self) -> Option<Node<'a>> {
-        let matchlen = scanners::shortcode(&self.input[self.scanner.pos + 1..])?;
+        let start = self.scanner.pos;
+        let rest = &self.input[start + 1..];
+        let len = shortcodes::name_len(rest);
+        if rest.as_bytes().get(len) != Some(&b':') {
+            return None;
+        }
 
-        let shortcode = &self.input[self.scanner.pos + 1..self.scanner.pos + 1 + matchlen - 1];
-
-        let nsc = NodeShortCode::resolve(shortcode)?;
-        self.scanner.pos += 1 + matchlen;
+        let nsc = NodeShortCode::resolve(&rest[..len])?;
+        self.scanner.pos += len + 2;
 
         Some(self.make_inline(
             NodeValue::ShortCode(Box::new(nsc)),
-            self.scanner.pos - 1 - matchlen,
+            start,
             self.scanner.pos - 1,
         ))
     }
@@ -838,33 +898,19 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
     }
 
     #[cfg(feature = "phoenix_heex")]
-    fn make_heex_inline<F>(&mut self, scanner: F, parent_line_offsets: &[usize]) -> Option<Node<'a>>
-    where
-        F: Fn(&str) -> Option<usize>,
-    {
-        let matchlen = scanner(&self.input[self.scanner.pos - 1..])?;
-        let start_pos = self.scanner.pos - 1;
-        self.scanner.pos = self.scanner.pos - 1 + matchlen;
+    fn handle_heex_inline(
+        &mut self,
+        start_pos: usize,
+        parent_line_offsets: &[usize],
+    ) -> Option<Node<'a>> {
+        let end_pos = self.heex_inline_ends.end(&self.input, start_pos)?;
+        self.scanner.pos = end_pos;
         let inl = self.make_inline(
-            NodeValue::HeexInline(self.input[start_pos..self.scanner.pos].to_string()),
+            NodeValue::HeexInline(self.input[start_pos..end_pos].to_string()),
             start_pos,
-            self.scanner.pos - 1,
+            end_pos - 1,
         );
-        self.adjust_node_newlines(inl, matchlen, 0, parent_line_offsets);
-        Some(inl)
-    }
-
-    #[cfg(feature = "phoenix_heex")]
-    fn handle_heex_inline_expression(&mut self, parent_line_offsets: &[usize]) -> Option<Node<'a>> {
-        let matchlen = strings::phoenix_inline_expression(&self.input[self.scanner.pos..])?;
-        let start_pos = self.scanner.pos;
-        self.scanner.pos += matchlen;
-        let inl = self.make_inline(
-            NodeValue::HeexInline(self.input[start_pos..self.scanner.pos].to_string()),
-            start_pos,
-            self.scanner.pos - 1,
-        );
-        self.adjust_node_newlines(inl, matchlen, 0, parent_line_offsets);
+        self.adjust_node_newlines(inl, end_pos - start_pos, 0, parent_line_offsets);
         Some(inl)
     }
 
@@ -953,28 +999,33 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
     // Handles wikilink syntax
     //   [[link text|url]]
     //   [[url|link text]]
-    fn handle_wikilink(&mut self) -> Option<Node<'a>> {
-        let startpos = self.scanner.pos;
-        let component = self.wikilink_url_link_label()?;
-        let url_clean = strings::clean_url(&component.url);
-        let (link_label, link_label_start_column, _link_label_end_column): (Cow<'_, str>, _, _) =
-            match &component.link_label {
-                Some((label, sc, ec)) => (entity::unescape_html(label), *sc, *ec),
-                None => (
-                    entity::unescape_html(&component.url),
-                    startpos + 1,
-                    self.scanner.pos - 3,
-                ),
+    //   ![[link text|url]]
+    //   ![[url|link text]]
+    fn handle_wikilink(&mut self, embed: bool, parent_line_offsets: &[usize]) -> Option<Node<'a>> {
+        let range_start = self.scanner.pos;
+
+        self.scanner.pos += if embed { 1 } else { 0 };
+
+        if let Some(component) = self.wikilink_url_link_label() {
+            let nl = NodeWikiLink {
+                url: strings::clean_url(&component.url).into(),
+                embed,
             };
+            let inl = self.make_inline(
+                NodeValue::WikiLink(nl),
+                range_start - 1,
+                self.scanner.pos - 1,
+            );
 
-        let nl = NodeWikiLink {
-            url: url_clean.into(),
-        };
-        let inl = self.make_inline(NodeValue::WikiLink(nl), startpos - 1, self.scanner.pos - 1);
+            self.append_wikilink_label(inl, component.label, range_start, parent_line_offsets);
+            self.adjust_node_newlines(inl, self.scanner.pos - range_start, 0, parent_line_offsets);
+            self.no_link_openers = true;
 
-        self.label_backslash_escapes(inl, &link_label, link_label_start_column);
-
-        Some(inl)
+            Some(inl)
+        } else {
+            self.scanner.pos = range_start;
+            None
+        }
     }
 
     fn wikilink_url_link_label(&mut self) -> Option<WikilinkComponents> {
@@ -991,14 +1042,13 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             return None;
         }
 
-        let left =
-            strings::trim_slice(&self.input[left_startpos + 1..self.scanner.pos]).to_string();
+        let left = self.trimmed_range(left_startpos + 1, self.scanner.pos);
 
         if self.peek_byte() == Some(b']') && self.peek_byte_n(1) == Some(b']') {
             self.scanner.pos += 2;
             return Some(WikilinkComponents {
-                url: left,
-                link_label: None,
+                url: self.input[left.clone()].replace('\n', " "),
+                label: left,
             });
         } else if self.peek_byte() != Some(b'|') {
             self.scanner.pos = left_startpos;
@@ -1013,26 +1063,30 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             return None;
         }
 
-        let right = strings::trim_slice(&self.input[right_startpos + 1..self.scanner.pos]);
+        let right = self.trimmed_range(right_startpos + 1, self.scanner.pos);
 
         if self.peek_byte() == Some(b']') && self.peek_byte_n(1) == Some(b']') {
             self.scanner.pos += 2;
 
-            match self.options.extension.wikilinks() {
-                Some(WikiLinksMode::UrlFirst) => Some(WikilinkComponents {
-                    url: left,
-                    link_label: Some((right.into(), right_startpos + 1, self.scanner.pos - 3)),
-                }),
-                Some(WikiLinksMode::TitleFirst) => Some(WikilinkComponents {
-                    url: right.into(),
-                    link_label: Some((left, left_startpos + 1, right_startpos - 1)),
-                }),
+            let (url, label) = match self.options.extension.wikilinks() {
+                Some(WikiLinksMode::UrlFirst) => (left, right),
+                Some(WikiLinksMode::TitleFirst) => (right, left),
                 None => unreachable!(),
-            }
+            };
+            Some(WikilinkComponents {
+                url: self.input[url].replace('\n', " "),
+                label,
+            })
         } else {
             self.scanner.pos = left_startpos;
             None
         }
+    }
+
+    fn trimmed_range(&self, start: usize, end: usize) -> Range<usize> {
+        let slice = &self.input[start..end];
+        let trimmed_start = start + slice.len() - strings::ltrim_slice(slice).len();
+        trimmed_start..trimmed_start + strings::trim_slice(slice).len()
     }
 
     // Locates the edge of a wikilink component (link label or url), and sets the
@@ -1072,90 +1126,100 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         true
     }
 
-    // Given a label, handles backslash escaped characters. Appends the resulting
-    // nodes to the container
-    fn label_backslash_escapes(&mut self, container: Node<'a>, label: &str, start_column: usize) {
-        let mut startpos = 0;
-        let mut offset = 0;
-        let bytes = label.as_bytes();
-        let len = label.len();
+    fn source_span(
+        &self,
+        origin: usize,
+        range: Range<usize>,
+        parent_line_offsets: &[usize],
+    ) -> Sourcepos {
+        let position = |pos: usize| -> LineColumn {
+            let (newlines, since_newline) = count_newlines(&self.input[origin..pos]);
+            if newlines == 0 {
+                let column = pos as isize + 1 + self.column_offset + self.line_offset as isize;
+                (self.line, usize::try_from(column).unwrap()).into()
+            } else {
+                let line = self.line + newlines;
+                let column = parent_line_offsets[line - self.block_line] + since_newline + 1;
+                (line, column).into()
+            }
+        };
+        let last_char_len = self.input[range.clone()]
+            .chars()
+            .next_back()
+            .unwrap()
+            .len_utf8();
+        let last_char = position(range.end - last_char_len);
+        (
+            position(range.start),
+            last_char.column_add(last_char_len as isize - 1),
+        )
+            .into()
+    }
 
-        while offset < len {
-            let b = bytes[offset];
+    fn append_wikilink_label(
+        &self,
+        container: Node<'a>,
+        label: Range<usize>,
+        origin: usize,
+        parent_line_offsets: &[usize],
+    ) {
+        let bytes = self.input.as_bytes();
+        let append_text = |range: Range<usize>| {
+            if !range.is_empty() {
+                let text = entity::unescape_html(&self.input[range.clone()]);
+                let span = self.source_span(origin, range, parent_line_offsets);
+                container.append(make_inline(self.arena, NodeValue::Text(text.into()), span));
+            }
+        };
+        let mut text_start = label.start;
+        let mut offset = label.start;
 
-            if b == b'\\' && (offset + 1) < len && ispunct(bytes[offset + 1]) {
-                let preceding_text = self.make_inline(
-                    NodeValue::Text(label[startpos..offset].to_string().into()),
-                    start_column + startpos,
-                    start_column + offset - 1,
-                );
+        while offset < label.end {
+            if bytes[offset] == b'\\' && offset + 1 < label.end && ispunct(bytes[offset + 1]) {
+                append_text(text_start..offset);
 
-                container.append(preceding_text);
+                let span = self.source_span(origin, offset..offset + 2, parent_line_offsets);
+                let escaped = self.input[offset + 1..offset + 2].to_string();
 
-                let inline_text = self.make_inline(
-                    NodeValue::Text(label[offset + 1..offset + 2].to_string().into()),
-                    start_column + offset,
-                    start_column + offset + 1,
-                );
-
-                if self.options.render.escaped_char_spans {
-                    let span = self.make_inline(
-                        NodeValue::Escaped,
-                        start_column + offset,
-                        start_column + offset + 1,
-                    );
-
-                    span.append(inline_text);
-                    container.append(span);
+                if self.options.keeps_escaped() {
+                    let char_span =
+                        self.source_span(origin, offset + 1..offset + 2, parent_line_offsets);
+                    let text = make_inline(self.arena, NodeValue::Text(escaped.into()), char_span);
+                    let escaped_span = make_inline(self.arena, NodeValue::Escaped, span);
+                    escaped_span.append(text);
+                    container.append(escaped_span);
                 } else {
-                    container.append(inline_text);
+                    container.append(make_inline(
+                        self.arena,
+                        NodeValue::Text(escaped.into()),
+                        span,
+                    ));
                 }
 
                 offset += 2;
-                startpos = offset;
+                text_start = offset;
             } else {
                 offset += 1;
             }
         }
 
-        if startpos != offset {
-            container.append(self.make_inline(
-                NodeValue::Text(label[startpos..offset].to_string().into()),
-                start_column + startpos,
-                start_column + offset - 1,
-            ));
-        }
+        append_text(text_start..offset);
     }
 
-    fn handle_inline_footnote(&mut self) -> Option<Node<'a>> {
+    fn handle_inline_footnote(&mut self, parent_line_offsets: &[usize]) -> Option<Node<'a>> {
         let startpos = self.scanner.pos;
 
         // We're at ^, next should be [
         self.scanner.pos += 2; // Skip ^[
 
-        // Find the closing ]
-        let mut depth = 1;
-        let mut endpos = self.scanner.pos;
-        while endpos < self.input.len() && depth > 0 {
-            match self.input.as_bytes()[endpos] {
-                b'[' => depth += 1,
-                b']' => depth -= 1,
-                b'\\' if endpos + 1 < self.input.len() => {
-                    endpos += 1; // Skip escaped character
-                }
-                _ => {}
-            }
-            endpos += 1;
-        }
-
-        if depth != 0 {
+        let closers = self
+            .bracket_closers
+            .get_or_insert_with(|| match_brackets(&self.input));
+        let Some(&endpos) = closers.get(&(startpos + 1)) else {
             // No matching closing bracket, treat as regular text
             self.scanner.pos = startpos + 1;
             return Some(self.make_inline(NodeValue::Text("^".into()), startpos, startpos));
-        }
-
-        // endpos is now one past the ], so adjust
-        endpos -= 1;
+        };
 
         // Extract the content
         let content = &self.input[self.scanner.pos..endpos];
@@ -1194,47 +1258,39 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         );
 
         // Create a paragraph to hold the inline content
-        let para_ast = Ast::new(
-            NodeValue::Paragraph,
-            (1, 1).into(), // Use line 1 as base
-        );
-        // Build line_offsets by scanning for newlines in the content
-        let mut line_offsets = vec![0];
-
-        let mut i = 0;
-        let bytes = content.as_bytes();
-        let len = content.len();
-        while i < len {
-            match bytes[i] {
-                b'\r' if i + 1 < len && bytes[i + 1] == b'\n' => {
-                    i += 1;
-                    line_offsets.push(i + 1);
-                }
-                b'\n' | b'\r' => {
-                    line_offsets.push(i + 1);
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-
-        let para_node = self.arena.alloc(para_ast.into());
+        let para_node = self
+            .arena
+            .alloc(Ast::new(NodeValue::Paragraph, (self.line, 1).into()).into());
         def_node.append(para_node);
+
+        let (newlines, _) = count_newlines(content);
+        let adjusted_line = self.line - self.block_line;
+        let mut line_offsets = Vec::with_capacity(newlines + 1);
+        line_offsets.push(
+            usize::try_from(
+                self.scanner.pos as isize + self.column_offset + self.line_offset as isize,
+            )
+            .unwrap(),
+        );
+        line_offsets
+            .extend_from_slice(&parent_line_offsets[adjusted_line + 1..=adjusted_line + newlines]);
 
         // Parse the content recursively as inlines
         let mut subj = Subject::new(
             self.arena,
             self.options,
             content.into(),
-            1, // Use line 1 to match the paragraph's sourcepos
+            self.line,
             self.refmap,
             self.tables,
+            self.crlf_lines,
             self.footnote_defs,
             self.delimiter_arena,
+            self.cancellation,
             self.inline_footnote_depth + 1,
         );
 
-        while subj.parse_inline(para_node, 1, &line_offsets) {}
+        while subj.parse_inline(para_node, self.line, &line_offsets) && !self.cancellation.step() {}
         subj.process_emphasis(0);
         subj.clear_brackets();
 
@@ -1260,6 +1316,12 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
         // Move position past the closing ]
         self.scanner.pos = endpos + 1;
+        self.adjust_node_newlines(ref_node, endpos + 1 - startpos, 0, parent_line_offsets);
+
+        let sourcepos = ref_node.data().sourcepos;
+        def_node.data_mut().sourcepos = sourcepos;
+        let content_end = para_node.last_child().unwrap().data().sourcepos.end;
+        para_node.data_mut().sourcepos = (sourcepos.start.column_add(2), content_end).into();
 
         Some(ref_node)
     }
@@ -1276,58 +1338,70 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         }
         let startpos = self.scanner.pos;
         let opendollars = self.take_while(b'$');
-        let mut code_math = false;
 
-        // check for code math
-        if opendollars == 1 && self.options.extension.math_code && (self.peek_byte() == Some(b'`'))
-        {
-            code_math = true;
-            self.scanner.pos += 1;
+        if opendollars == 1 && self.options.extension.math_code && self.peek_byte() == Some(b'`') {
+            if let Some(node) = self.handle_code_math(startpos, parent_line_offsets) {
+                return node;
+            }
+            self.scanner.pos = startpos + 1;
+            return self.make_inline(NodeValue::Text("$".into()), startpos, startpos);
         }
-        let fence_length = if code_math { 2 } else { opendollars };
 
-        let endpos: Option<usize> = if code_math {
-            self.scan_to_closing_code_dollar()
-        } else {
-            self.scan_to_closing_dollar(opendollars)
-        }
-        .filter(|endpos| endpos - startpos >= fence_length * 2 + 1);
+        let endpos: Option<usize> = self
+            .scan_to_closing_dollar(opendollars)
+            .filter(|endpos| endpos - startpos >= opendollars * 2 + 1);
 
         if let Some(endpos) = endpos {
-            let buf = &self.input[startpos + fence_length..endpos - fence_length];
-            let buf = if code_math || opendollars == 1 {
-                strings::normalize_code(buf)
-            } else {
-                buf.into()
-            };
             let math = NodeMath {
-                dollar_math: !code_math,
+                dollar_math: true,
                 display_math: opendollars == 2,
-                literal: buf.into(),
+                literal: self.input[startpos + opendollars..endpos - opendollars].into(),
             };
             let node = self.make_inline(NodeValue::Math(math), startpos, endpos - 1);
             self.adjust_node_newlines(
                 node,
-                endpos - startpos - fence_length,
-                fence_length,
+                endpos - startpos - opendollars,
+                opendollars,
                 parent_line_offsets,
             );
             node
-        } else if code_math {
-            self.scanner.pos = startpos + 1;
-            self.make_inline(
-                NodeValue::Text("$".into()),
-                self.scanner.pos - 1,
-                self.scanner.pos - 1,
-            )
         } else {
-            self.scanner.pos = startpos + fence_length;
+            self.scanner.pos = startpos + opendollars;
             self.make_inline(
                 NodeValue::Text("$".repeat(opendollars).into()),
-                self.scanner.pos - fence_length,
+                startpos,
                 self.scanner.pos - 1,
             )
         }
+    }
+
+    fn handle_code_math(
+        &mut self,
+        startpos: usize,
+        parent_line_offsets: &[usize],
+    ) -> Option<Node<'a>> {
+        let openticks = self.take_while(b'`');
+        let content_start = self.scanner.pos;
+        let endpos = self.scan_to_closing_backtick(openticks)?;
+        if self.peek_byte() != Some(b'$') {
+            return None;
+        }
+        self.scanner.pos += 1;
+
+        let fence_length = openticks + 1;
+        let math = NodeMath {
+            dollar_math: false,
+            display_math: false,
+            literal: strings::normalize_code(&self.input[content_start..endpos - openticks]).into(),
+        };
+        let node = self.make_inline(NodeValue::Math(math), startpos, self.scanner.pos - 1);
+        self.adjust_node_newlines(
+            node,
+            self.scanner.pos - startpos - fence_length,
+            fence_length,
+            parent_line_offsets,
+        );
+        Some(node)
     }
 
     /////////////////////////////////////
@@ -1387,7 +1461,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         // This array is an important optimization that prevents searching down
         // the stack for openers we've previously searched for and know don't
         // exist, preventing exponential blowup on pathological cases.
-        let mut openers_bottom: [usize; 54] = [stack_bottom; 54];
+        let mut openers_bottom: [usize; 42] = [stack_bottom; 42];
+        let mut quote_openers: [Vec<&'d Delimiter<'a, 'd>>; 2] = [vec![], vec![]];
 
         // This is traversing the stack from the top to the bottom, setting `closer` to
         // the delimiter directly above `stack_bottom`. In the case where we are processing
@@ -1401,7 +1476,31 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         }
 
         while let Some(c) = closer {
-            if c.can_close {
+            if self.cancellation.step() {
+                break;
+            }
+            let quote = match c.delim_byte {
+                b'"' => Some(("“", "”", 0)),
+                b'\'' => Some(("‘", "’", 1)),
+                _ => None,
+            };
+            if let Some((left, right, kind)) = quote {
+                closer = c.next.get();
+                if c.can_close {
+                    *c.inl.data_mut().value.text_mut().unwrap() = right.into();
+                    if let Some(opener) = quote_openers[kind].pop() {
+                        *opener.inl.data_mut().value.text_mut().unwrap() = left.into();
+                        self.remove_delimiter(opener);
+                        self.remove_delimiter(c);
+                        continue;
+                    }
+                }
+                if c.can_open {
+                    quote_openers[kind].push(c);
+                } else {
+                    self.remove_delimiter(c);
+                }
+            } else if c.can_close {
                 // Each time through the outer `closer` loop we reset the opener
                 // to the element below the closer, and search down the stack
                 // for a matching opener.
@@ -1413,12 +1512,10 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                     b'|' => 0,
                     b'~' => 1,
                     b'^' => 2,
-                    b'"' => 3,
-                    b'\'' => 4,
-                    b'_' => 5,
-                    b'*' => 6,
-                    b'=' => 7,
-                    b'+' => 8,
+                    b'_' => 3,
+                    b'*' => 4,
+                    b'=' => 5,
+                    b'+' => 6,
                     _ => unreachable!(),
                 };
                 let ix = base * 6 + (c.can_open as usize) * 3 + c.length % 3;
@@ -1435,6 +1532,9 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 // failed to find, avoiding repeatedly rescanning the bottom of
                 // the stack, using the openers_bottom array.
                 while opener.is_some_and(|o| o.position >= openers_bottom[ix]) {
+                    if self.cancellation.step() {
+                        break;
+                    }
                     let o = opener.unwrap();
                     if o.can_open && o.delim_byte == c.delim_byte {
                         // This is a bit convoluted; see points 9 and 10 here:
@@ -1446,7 +1546,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                         // that matches the last ** or *, we need to skip it,
                         // and this algorithm ensures we do. (The sum of the
                         // lengths are a multiple of 3.)
-                        let odd_match = (c.can_open || o.can_close)
+                        let odd_match = c.delim_byte != b'|'
+                            && (c.can_open || o.can_close)
                             && ((o.length + c.length) % 3 == 0)
                             && !(o.length % 3 == 0 && c.length % 3 == 0);
                         if !odd_match {
@@ -1459,47 +1560,32 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
                 let old_c = c;
 
-                // There's a case here for every possible delimiter. If we found
-                // a matching opening delimiter for our closing delimiter, they
-                // both get passed.
-                if self.tables.emph[c.delim_byte as usize] {
-                    if opener_found {
-                        // Finally, here's the happy case where the delimiters
-                        // match and they are inserted. We get a new closer
-                        // delimiter and go around the loop again.
-                        //
-                        // Note that for "***" and "___" delimiters of length
-                        // greater than 2, insert_emph will create a `Strong`
-                        // node (i.e. "**"), then _truncate_ the delimiters in
-                        // place, turning them into e.g. "*" delimiters, and
-                        // hand us back the same mutated closer to be matched
-                        // again.
-                        //
-                        // In general though the closer will be the next
-                        // delimiter up the stack.
-                        closer = self.insert_emph(opener.unwrap(), c);
-                    } else {
-                        // When no matching opener is found we move the closer
-                        // up the stack, do some bookkeeping with old_closer
-                        // (below), try again.
-                        closer = c.next.get();
+                if opener_found {
+                    // Finally, here's the happy case where the delimiters
+                    // match and they are inserted. We get a new closer
+                    // delimiter and go around the loop again.
+                    //
+                    // Note that for "***" and "___" delimiters of length
+                    // greater than 2, insert_emph will create a `Strong`
+                    // node (i.e. "**"), then _truncate_ the delimiters in
+                    // place, turning them into e.g. "*" delimiters, and
+                    // hand us back the same mutated closer to be matched
+                    // again.
+                    //
+                    // In general though the closer will be the next
+                    // delimiter up the stack.
+                    let opener = opener.unwrap();
+                    for openers in &mut quote_openers {
+                        while openers.last().is_some_and(|q| q.position > opener.position) {
+                            openers.pop();
+                        }
                     }
-                } else if c.delim_byte == b'\'' || c.delim_byte == b'"' {
-                    *c.inl.data_mut().value.text_mut().unwrap() =
-                        if c.delim_byte == b'\'' { "’" } else { "”" }.into();
+                    closer = self.insert_emph(opener, c);
+                } else {
+                    // When no matching opener is found we move the closer
+                    // up the stack, do some bookkeeping with old_closer
+                    // (below), try again.
                     closer = c.next.get();
-
-                    if opener_found {
-                        *opener.unwrap().inl.data_mut().value.text_mut().unwrap() =
-                            if old_c.delim_byte == b'\'' {
-                                "‘"
-                            } else {
-                                "“"
-                            }
-                            .into();
-                        self.remove_delimiter(opener.unwrap());
-                        self.remove_delimiter(old_c);
-                    }
                 }
 
                 // If the search for an opener was unsuccessful, then record
@@ -1582,7 +1668,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         let opener_byte = opener.inl.data().value.text().unwrap().as_bytes()[0];
         let mut opener_num_bytes = opener.inl.data().value.text().unwrap().len();
         let mut closer_num_bytes = closer.inl.data().value.text().unwrap().len();
-        let use_delims = if closer_num_bytes >= 2 && opener_num_bytes >= 2 {
+        let use_delims = if opener_byte != b'^' && closer_num_bytes >= 2 && opener_num_bytes >= 2 {
             2
         } else {
             1
@@ -1595,7 +1681,15 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             && opener_byte == b'~'
             && (opener_num_bytes != closer_num_bytes || opener_num_bytes > 0)
         {
-            return None;
+            let next = closer.next.get();
+            let mut delim = closer;
+            while delim != opener {
+                let prev = delim.prev.get().unwrap();
+                self.remove_delimiter(delim);
+                delim = prev;
+            }
+            self.remove_delimiter(opener);
+            return next;
         }
 
         opener
@@ -1634,7 +1728,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 // Unlike for |, these cases have to be handled because they will match
                 // in the event subscript but not strikethrough is enabled
                 if self.options.extension.strikethrough {
-                    NodeValue::Strikethrough
+                    NodeValue::Strikethrough(NodeStrikethrough::default())
                 } else if use_delims == 1 {
                     NodeValue::EscapedTag("~")
                 } else {
@@ -1663,9 +1757,9 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             } else if self.options.extension.underline && opener_byte == b'_' && use_delims == 2 {
                 NodeValue::Underline
             } else if use_delims == 1 {
-                NodeValue::Emph
+                NodeValue::Emph(NodeEmph::default())
             } else {
-                NodeValue::Strong
+                NodeValue::Strong(NodeStrong::default())
             },
             // These are overridden immediately below.
             self.scanner.pos,
@@ -1765,7 +1859,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             let mut itm = last.inl_text.next_sibling();
             while let Some(it) = itm {
                 match it.data().value {
-                    NodeValue::Text(ref s) if is_blank(s) => (),
+                    NodeValue::Text(ref s) if is_blank_to_line_end(s) => (),
                     _ => {
                         non_blank_found = true;
                         break;
@@ -1806,16 +1900,6 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 let endall = endtitle + scanners::spacechars(&self.input[endtitle..]).unwrap_or(0);
 
                 if endall < self.input.len() && self.input.as_bytes()[endall] == b')' {
-                    let source_end_pos = if endurl < endall
-                        && self.input.as_bytes()[endurl..endall]
-                            .iter()
-                            .any(|&c| strings::is_line_end_char(c))
-                    {
-                        endurl
-                    } else {
-                        endall + 1
-                    };
-
                     self.scanner.pos = endall + 1;
                     let url = strings::clean_url(url);
                     let title = strings::clean_title(&self.input[starttitle..endtitle]);
@@ -1823,7 +1907,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                         is_image,
                         url.into(),
                         title.into(),
-                        source_end_pos,
+                        None,
+                        after_link_text_pos,
                         parent_line_offsets,
                     );
                     return None;
@@ -1862,6 +1947,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         // Only clone the original label if we actually need to call the callback
         if reff.is_none()
             && let Some(callback) = &self.options.parse.broken_link_callback
+            && !self.refmap.contains(&normalized_lab)
         {
             reff = callback
                 .resolve(BrokenLinkReference {
@@ -1879,117 +1965,41 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 is_image,
                 reff.url,
                 reff.title,
-                self.scanner.pos,
+                Some(normalized_lab),
+                after_link_text_pos,
                 parent_line_offsets,
             );
             return None;
         }
 
-        let bracket_inl_text = last.inl_text;
-
         if self.options.extension.footnotes
             && !last.bracket_after
-            && bracket_inl_text.next_sibling().is_some_and(|n| {
-                n.data()
-                    .value
-                    .text()
-                    .is_some_and(|t| t.as_bytes().starts_with(b"^"))
-            })
+            && let Some(label) = self.input[last.position..initial_pos - 1].strip_prefix('^')
+            && self.footnote_defs.is_defined(label)
         {
-            let mut text = String::new();
-            let mut sibling_iterator = bracket_inl_text.following_siblings();
+            let bracket_inl_text = last.inl_text;
+            let inl = self.make_inline(
+                NodeValue::FootnoteReference(Box::new(NodeFootnoteReference {
+                    name: label.to_string(),
+                    texts: vec![(format!("^{label}"), label.len() + 1)],
+                    ref_num: 0,
+                    ix: 0,
+                })),
+                initial_pos - 1,
+                initial_pos - 1,
+            );
+            inl.data_mut().sourcepos.start = bracket_inl_text.data().sourcepos.start;
+            bracket_inl_text.insert_before(inl);
 
+            let contents: Vec<_> = bracket_inl_text.following_siblings().collect();
+            for node in contents {
+                node.detach();
+            }
+
+            self.remove_delimiters(last.position);
+            self.brackets.pop();
             self.scanner.pos = initial_pos;
-
-            // Skip the initial node, which holds the `[`
-            sibling_iterator.next().unwrap();
-
-            // The footnote name could have been parsed into multiple text/htmlinline nodes.
-            // For example `[^_foo]` gives `^`, `_`, and `foo`. So pull them together.
-            // Since we're handling the closing bracket, the only siblings at this point are
-            // related to the footnote name.
-            //
-            // This re-construction of the original text value is an awful HACK
-            // we should reconsider.  Can't we go back to the subject and pull
-            // it from there?
-
-            // If there's a non-Text/HtmlInline, such as SoftBreak, don't try to
-            // do anything fancy here at all.
-            let mut sussy = false;
-
-            let mut texts = vec![];
-
-            for sibling in sibling_iterator {
-                let sibling_ast = sibling.data();
-                if sibling_ast.sourcepos.start.line != sibling_ast.sourcepos.end.line
-                    || sibling_ast.sourcepos.end.column < sibling_ast.sourcepos.start.column
-                {
-                    sussy = true;
-                    break;
-                }
-
-                match sibling_ast.value {
-                    NodeValue::Text(ref literal) => {
-                        text.push_str(literal);
-                        texts.push((
-                            literal.to_string(),
-                            sibling_ast.sourcepos.end.column - sibling_ast.sourcepos.start.column
-                                + 1,
-                        ));
-                    }
-                    NodeValue::HtmlInline(ref literal) => {
-                        text.push_str(literal);
-                        texts.push((
-                            literal.to_string(),
-                            sibling_ast.sourcepos.end.column - sibling_ast.sourcepos.start.column
-                                + 1,
-                        ));
-                    }
-                    _ => {
-                        sussy = true;
-                        break;
-                    }
-                };
-            }
-
-            if !sussy && text.len() > 1 {
-                let inl = self.make_inline(
-                    NodeValue::FootnoteReference(Box::new(NodeFootnoteReference {
-                        name: text[1..].to_string(),
-                        texts,
-                        ref_num: 0,
-                        ix: 0,
-                    })),
-                    // Overridden immediately below.
-                    self.scanner.pos,
-                    self.scanner.pos,
-                );
-                inl.data_mut().sourcepos.start.column =
-                    bracket_inl_text.data().sourcepos.start.column;
-                inl.data_mut().sourcepos.end.column = usize::try_from(
-                    self.scanner.pos as isize + self.column_offset + self.line_offset as isize,
-                )
-                .unwrap();
-                bracket_inl_text.insert_before(inl);
-
-                // detach all the nodes, including bracket_inl_text
-                sibling_iterator = bracket_inl_text.following_siblings();
-                for sibling in sibling_iterator {
-                    match sibling.data().value {
-                        NodeValue::Text(_) | NodeValue::HtmlInline(_) => {
-                            sibling.detach();
-                        }
-                        _ => {}
-                    };
-                }
-
-                // We don't need to process emphasis for footnote names, so cleanup
-                // any outstanding delimiters
-                self.remove_delimiters(last.position);
-
-                self.brackets.pop();
-                return None;
-            }
+            return None;
         }
 
         self.brackets.pop();
@@ -2006,12 +2016,17 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         is_image: bool,
         url: String,
         title: String,
-        source_end_pos: usize,
-        #[cfg_attr(not(feature = "attributes"), allow(unused))] parent_line_offsets: &[usize],
+        reference: Option<String>,
+        after_link_text_pos: usize,
+        parent_line_offsets: &[usize],
     ) {
         let last = self.brackets.pop().unwrap();
 
-        let nl = NodeLink { url, title };
+        let nl = NodeLink {
+            url,
+            title,
+            reference,
+        };
         let inl = make_inline(
             self.arena,
             if is_image {
@@ -2024,13 +2039,20 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 (
                     self.line,
                     usize::try_from(
-                        source_end_pos as isize + self.column_offset + self.line_offset as isize,
+                        self.scanner.pos as isize + self.column_offset + self.line_offset as isize,
                     )
                     .unwrap(),
                 )
                     .into(),
             )
                 .into(),
+        );
+
+        self.adjust_node_newlines(
+            inl,
+            self.scanner.pos - after_link_text_pos,
+            0,
+            parent_line_offsets,
         );
 
         #[cfg(feature = "attributes")]
@@ -2061,11 +2083,6 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
     ////////////////////
 
     #[inline]
-    fn eof(&self) -> bool {
-        self.scanner.eof(&self.input)
-    }
-
-    #[inline]
     fn peek_byte(&self) -> Option<u8> {
         self.scanner.peek_byte(&self.input)
     }
@@ -2081,8 +2098,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
     }
 
     #[inline]
-    fn skip_line_end(&mut self) -> bool {
-        self.scanner.skip_line_end(&self.input)
+    fn eol_end(&self, nlpos: usize) -> usize {
+        nlpos + usize::from(self.crlf_lines.binary_search(&self.line).is_ok())
     }
 
     #[inline]
@@ -2097,20 +2114,19 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
     fn find_special_char(&self) -> usize {
         let bytes = self.input.as_bytes();
-        let mut i = self.scanner.pos;
-        while i < bytes.len() {
-            if self.tables.special[bytes[i] as usize] && self.is_special_char_at(i) {
-                return i;
+        let mut pos = self.scanner.pos;
+        while let Some(i) = self.tables.special.find(&bytes[pos..]) {
+            if self.is_special_char_at(pos + i) {
+                return pos + i;
             }
-            i += 1;
+            pos += i + 1;
         }
-        i
+        bytes.len()
     }
 
     fn is_special_char_at(&self, i: usize) -> bool {
         let bytes = self.input.as_bytes();
         match bytes[i] {
-            b'^' => self.brackets.is_empty(),
             b'w' => bytes[i..].starts_with(b"www."),
             b':' => !self.tables.colon_needs_slashes || bytes[i + 1..].starts_with(b"//"),
             _ => true,
@@ -2154,6 +2170,7 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             return None;
         }
 
+        let content_start = self.scanner.pos;
         let matcher = dollar_matcher();
         loop {
             let Some(index) = matcher.find(&self.input.as_bytes()[self.scanner.pos..]) else {
@@ -2170,7 +2187,12 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             }
 
             // dollar signs must also be backslash-escaped if they occur within math
-            if opendollarlength == 1 && c == b'\\' {
+            let backslashes = self.input.as_bytes()[content_start..self.scanner.pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if backslashes % 2 == 1 {
                 self.scanner.pos += 1;
                 continue;
             }
@@ -2188,51 +2210,60 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         }
     }
 
-    fn scan_to_closing_code_dollar(&mut self) -> Option<usize> {
-        assert!(self.options.extension.math_code);
-
-        let matcher = dollar_matcher();
-        loop {
-            let Some(index) = matcher.find(&self.input.as_bytes()[self.scanner.pos..]) else {
-                self.scanner.pos = self.input.len();
-                return None;
-            };
-            self.scanner.pos += index;
-
-            let c = self.input.as_bytes()[self.scanner.pos - 1];
-            self.scanner.pos += 1;
-            if c == b'`' {
-                return Some(self.scanner.pos);
-            }
-        }
-    }
-
-    fn scan_to_closing_latex_math(&self, startpos: usize, closing_delimiter: u8) -> Option<usize> {
+    fn scan_to_closing_latex_math(
+        &mut self,
+        startpos: usize,
+        closing_delimiter: u8,
+    ) -> Option<usize> {
         let bytes = self.input.as_bytes();
         let input = bytes.get(startpos..)?;
         let matcher = backslash_matcher();
+        let leading_run_end = startpos + input.iter().take_while(|&&b| b == b'\\').count();
+        let no_closer_from =
+            &mut self.latex_math_no_closer_from[usize::from(closing_delimiter == b']')];
+        let known_absent = startpos >= *no_closer_from;
 
+        let mut escaped_until = startpos;
         for index in matcher.iter(input) {
             let pos = startpos + index;
+            if known_absent && pos > leading_run_end {
+                return None;
+            }
+            if pos < escaped_until {
+                continue;
+            }
             if bytes.get(pos + 1) == Some(&closing_delimiter) {
                 return Some(pos);
             }
+            escaped_until = pos + 2;
         }
 
+        if !known_absent {
+            *no_closer_from = leading_run_end;
+        }
         None
     }
 
-    fn get_before_char(&self, pos: usize) -> (char, Option<usize>) {
+    fn get_before_char(&self, pos: usize, walk: &Cell<(usize, usize)>) -> (char, Option<usize>) {
         if pos == 0 {
             return ('\n', None);
         }
+        let (cached_pos, cached_before) = walk.get();
         let mut before_char_pos = pos - 1;
-        while before_char_pos > 0
-            && (self.input.as_bytes()[before_char_pos] >> 6 == 2
-                || self.tables.skip[self.input.as_bytes()[before_char_pos] as usize])
-        {
+        loop {
+            if before_char_pos + 1 == cached_pos {
+                before_char_pos = cached_before;
+                break;
+            }
+            if !(before_char_pos > 0
+                && (self.input.as_bytes()[before_char_pos] >> 6 == 2
+                    || self.tables.skip[self.input.as_bytes()[before_char_pos] as usize]))
+            {
+                break;
+            }
             before_char_pos -= 1;
         }
+        walk.set((pos, before_char_pos));
         match self.input[before_char_pos..pos].chars().next() {
             Some(x) => {
                 if (x as usize) < 256 && self.tables.skip[x as usize] {
@@ -2245,8 +2276,32 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
         }
     }
 
+    fn get_after_char(&self, pos: usize) -> char {
+        if pos >= self.input.len() {
+            return '\n';
+        }
+        let (walk_start, walk_end) = self.after_char_walk.get();
+        let mut after_char_pos = pos;
+        if (walk_start..=walk_end).contains(&after_char_pos) {
+            after_char_pos = walk_end;
+        } else {
+            while after_char_pos < self.input.len() - 1
+                && self.tables.skip[self.input.as_bytes()[after_char_pos] as usize]
+            {
+                after_char_pos += 1;
+            }
+            self.after_char_walk.set((pos, after_char_pos));
+        }
+        match self.input[after_char_pos..].chars().next() {
+            Some(x) if (x as usize) < 256 && self.tables.skip[x as usize] => '\n',
+            Some(x) => x,
+            None => '\n',
+        }
+    }
+
     fn scan_delims(&mut self, b: u8) -> (usize, bool, bool) {
-        let (before_char, before_char_pos) = self.get_before_char(self.scanner.pos);
+        let (before_char, before_char_pos) =
+            self.get_before_char(self.scanner.pos, &self.before_char_walk);
 
         let mut numdelims = 0;
         if b == b'\'' || b == b'"' {
@@ -2259,35 +2314,18 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
             }
         }
 
-        let after_char = if self.eof() {
-            '\n'
-        } else {
-            let mut after_char_pos = self.scanner.pos;
-            while after_char_pos < self.input.len() - 1
-                && self.tables.skip[self.input.as_bytes()[after_char_pos] as usize]
-            {
-                after_char_pos += 1;
-            }
-            match self.input[after_char_pos..].chars().next() {
-                Some(x) => {
-                    if (x as usize) < 256 && self.tables.skip[x as usize] {
-                        '\n'
-                    } else {
-                        x
-                    }
-                }
-                None => '\n',
-            }
-        };
+        let after_char = self.get_after_char(self.scanner.pos);
 
         let cjk_friendly = self.options.extension.cjk_friendly_emphasis;
         let mut two_before_char: Option<char> = None;
 
+        let ignore_punctuation = (self.options.extension.superscript && b == b'^')
+            || (self.options.extension.subscript && b == b'~' && numdelims == 1);
+
         let left_flanking = numdelims > 0
             && !after_char.is_whitespace()
-            && (!after_char.is_cmark_punctuation()
-                || (self.options.extension.superscript && b == b'^')
-                || (self.options.extension.subscript && b == b'~')
+            && (ignore_punctuation
+                || !after_char.is_cmark_punctuation()
                 || before_char.is_whitespace()
                 || if !cjk_friendly {
                     before_char.is_cmark_punctuation()
@@ -2295,7 +2333,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                     after_char.is_cjk()
                         || if before_char.is_non_emoji_general_purpose_vs() {
                             if let Some(before_char_pos) = before_char_pos {
-                                let (two_before_char_, _) = self.get_before_char(before_char_pos);
+                                let (two_before_char_, _) = self
+                                    .get_before_char(before_char_pos, &self.two_before_char_walk);
                                 two_before_char = Some(two_before_char_);
                                 two_before_char_.is_cjk()
                                     || two_before_char_.is_cmark_punctuation()
@@ -2311,31 +2350,36 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                 });
         let right_flanking = numdelims > 0
             && !before_char.is_whitespace()
-            && (!if !cjk_friendly {
-                before_char.is_cmark_punctuation()
-            } else {
-                !after_char.is_cjk()
-                    && if before_char.is_non_emoji_general_purpose_vs() {
-                        let two_before_char = if let Some(two_before_char_) = two_before_char {
-                            two_before_char_
-                        } else if let Some(before_char_pos) = before_char_pos {
-                            let (two_before_char_, _) = self.get_before_char(before_char_pos);
-                            two_before_char = Some(two_before_char_);
-                            two_before_char_
+            && (ignore_punctuation
+                || !if !cjk_friendly {
+                    before_char.is_cmark_punctuation()
+                } else {
+                    !after_char.is_cjk()
+                        && if before_char.is_non_emoji_general_purpose_vs() {
+                            let two_before_char = if let Some(two_before_char_) = two_before_char {
+                                two_before_char_
+                            } else if let Some(before_char_pos) = before_char_pos {
+                                let (two_before_char_, _) = self
+                                    .get_before_char(before_char_pos, &self.two_before_char_walk);
+                                two_before_char = Some(two_before_char_);
+                                two_before_char_
+                            } else {
+                                '\n'
+                            };
+                            !two_before_char.is_cjk()
+                                && two_before_char.is_cmark_punctuation()
+                                && !(two_before_char.is_cjk_ambiguous_punctuation_candidate()
+                                    && before_char == '\u{fe01}')
                         } else {
-                            '\n'
-                        };
-                        !two_before_char.is_cjk()
-                            && two_before_char.is_cmark_punctuation()
-                            && !(two_before_char.is_cjk_ambiguous_punctuation_candidate()
-                                && before_char == '\u{fe01}')
-                    } else {
-                        !before_char.is_cjk() && before_char.is_cmark_punctuation()
-                    }
-            } || after_char.is_whitespace()
+                            !before_char.is_cjk() && before_char.is_cmark_punctuation()
+                        }
+                }
+                || after_char.is_whitespace()
                 || after_char.is_cmark_punctuation());
 
-        if b == b'_' {
+        if b == b'|' && numdelims >= 2 {
+            (numdelims, true, true)
+        } else if b == b'_' {
             (
                 numdelims,
                 left_flanking
@@ -2346,7 +2390,8 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
                             let two_before_char = if let Some(two_before_char_) = two_before_char {
                                 two_before_char_
                             } else if let Some(before_char_pos) = before_char_pos {
-                                self.get_before_char(before_char_pos).0
+                                self.get_before_char(before_char_pos, &self.two_before_char_walk)
+                                    .0
                             } else {
                                 '\n'
                             };
@@ -2398,65 +2443,102 @@ impl<'a, 'r, 'o, 'd, 'c, 'p> Subject<'a, 'r, 'o, 'd, 'c, 'p> {
 
     #[cfg(feature = "attributes")]
     fn handle_potential_attribute(&mut self, node: Node<'a>, parent_line_offsets: &[usize]) {
-        if self.peek_byte() != Some(b'{') {
-            return;
-        }
-
-        let Some((attrs, i)) = attributes::parse(&self.input[self.scanner.pos..]) else {
+        let Some((attrs, i)) = attributes::parse_chained(
+            &self.input,
+            self.scanner.pos,
+            &mut self.rejected_attribute_openers,
+        ) else {
             return;
         };
 
         let mut ast = node.data_mut();
         let (lines, last_line) = count_newlines(&self.input[self.scanner.pos..][..i]);
+        self.scanner.pos += i;
         if lines == 0 {
             ast.sourcepos.end.column += last_line;
         } else {
+            self.line += lines;
             ast.sourcepos.end.line += lines;
-            // XXX I really freestyled this next line.
-            ast.sourcepos.end.column =
-                parent_line_offsets[ast.sourcepos.end.line - ast.sourcepos.start.line] + last_line;
+            ast.sourcepos.end.column = parent_line_offsets[self.line - self.block_line] + last_line;
+            self.column_offset = -(self.scanner.pos as isize) + last_line as isize;
         }
         ast.attrs = Some(Box::new(attrs));
-
-        self.scanner.pos += i;
     }
 }
 
+fn match_brackets(input: &str) -> FxHashMap<usize, usize> {
+    let bytes = input.as_bytes();
+    let mut closers = FxHashMap::default();
+    let mut openers = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => openers.push(i),
+            b']' => {
+                if let Some(opener) = openers.pop() {
+                    closers.insert(opener, i);
+                }
+            }
+            b'\\' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    closers
+}
+
 pub struct RefMap {
-    pub map: FxHashMap<String, ResolvedReference>,
+    map: HashMap<String, RefMapEntry>,
     pub(crate) max_ref_size: usize,
     ref_size: Cell<usize>,
+}
+
+struct RefMapEntry {
+    reference: ResolvedReference,
+    size: usize,
 }
 
 impl RefMap {
     pub fn new() -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             max_ref_size: usize::MAX,
             ref_size: Cell::new(0),
         }
     }
 
+    pub fn contains(&self, lab: &str) -> bool {
+        self.map.contains_key(lab)
+    }
+
+    pub fn insert(&mut self, lab: String, reference: ResolvedReference) {
+        let size =
+            size_with_nul_replaced(&reference.url) + size_with_nul_replaced(&reference.title);
+        self.map
+            .entry(lab)
+            .or_insert(RefMapEntry { reference, size });
+    }
+
     fn lookup(&self, lab: &str) -> Option<&ResolvedReference> {
-        match self.map.get(lab) {
-            Some(entry) => {
-                let size = entry.url.len() + entry.title.len();
-                let ref_size = self.ref_size.get();
-                if size > self.max_ref_size - ref_size {
-                    None
-                } else {
-                    self.ref_size.set(ref_size + size);
-                    Some(entry)
-                }
-            }
-            None => None,
+        let entry = self.map.get(lab)?;
+        let ref_size = self.ref_size.get();
+        if entry.size > self.max_ref_size - ref_size {
+            None
+        } else {
+            self.ref_size.set(ref_size + entry.size);
+            Some(&entry.reference)
         }
     }
+}
+
+fn size_with_nul_replaced(s: &str) -> usize {
+    s.len() + s.bytes().filter(|&b| b == 0).count() * ('\u{fffd}'.len_utf8() - 1)
 }
 
 pub struct FootnoteDefs<'a> {
     defs: Vec<Node<'a>>,
     next: usize,
+    labels: HashSet<String>,
 }
 
 impl<'a> FootnoteDefs<'a> {
@@ -2464,7 +2546,18 @@ impl<'a> FootnoteDefs<'a> {
         Self {
             defs: Vec::new(),
             next: 1,
+            labels: HashSet::new(),
         }
+    }
+
+    pub fn define_label(&mut self, label: &str) {
+        self.labels
+            .insert(strings::normalize_label(label, Case::Fold));
+    }
+
+    pub fn is_defined(&self, label: &str) -> bool {
+        self.labels
+            .contains(&strings::normalize_label(label, Case::Fold))
     }
 
     pub fn next_name(&mut self) -> String {
@@ -2480,9 +2573,17 @@ impl<'a> FootnoteDefs<'a> {
     pub fn take(&mut self) -> Vec<Node<'a>> {
         mem::take(&mut self.defs)
     }
+
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    pub fn added_since(&self, len: usize) -> &[Node<'a>] {
+        &self.defs[len..]
+    }
 }
 
-pub struct Delimiter<'a: 'd, 'd> {
+pub(crate) struct Delimiter<'a: 'd, 'd> {
     inl: Node<'a>,
     position: usize,
     length: usize,
@@ -2529,7 +2630,7 @@ struct Bracket<'a> {
 #[derive(Clone)]
 struct WikilinkComponents {
     url: String,
-    link_label: Option<(String, usize, usize)>,
+    label: Range<usize>,
 }
 
 pub(crate) fn manual_scan_link_url(input: &str) -> Option<(&str, usize)> {
@@ -2546,7 +2647,7 @@ pub(crate) fn manual_scan_link_url(input: &str) -> Option<(&str, usize)> {
                 break;
             } else if b == b'\\' {
                 i += 2;
-            } else if b == b'\n' || b == b'\r' || b == b'<' {
+            } else if b == b'\n' || b == b'<' {
                 return None;
             } else {
                 i += 1;
@@ -2669,9 +2770,6 @@ impl Scanner {
 
     pub fn skip_line_end(&mut self, input: &str) -> bool {
         let old_pos = self.pos;
-        if self.peek_byte(input) == Some(b'\r') {
-            self.pos += 1;
-        }
         if self.peek_byte(input) == Some(b'\n') {
             self.pos += 1;
         }
@@ -2748,6 +2846,7 @@ mod tests {
         let mut footnote_defs = FootnoteDefs::new();
         let delimiter_arena = typed_arena::Arena::new();
         let tables = ByteTables::new(&options);
+        let cancellation = Cancellation::new(None);
         let input = format!("`{} ``tail`", "語".repeat(32));
         let double_backtick_pos = input.find("``").unwrap();
         let mut subject = Subject::new(
@@ -2757,8 +2856,10 @@ mod tests {
             1,
             &mut refmap,
             &tables,
+            &[],
             &mut footnote_defs,
             &delimiter_arena,
+            &cancellation,
             0,
         );
         subject.scanner.pos = 1;
@@ -2779,6 +2880,7 @@ mod tests {
         let mut footnote_defs = FootnoteDefs::new();
         let delimiter_arena = typed_arena::Arena::new();
         let tables = ByteTables::new(&options);
+        let cancellation = Cancellation::new(None);
         let input = format!("`{} ``tail", "語".repeat(32));
         let double_backtick_pos = input.find("``").unwrap();
         let mut subject = Subject::new(
@@ -2788,8 +2890,10 @@ mod tests {
             1,
             &mut refmap,
             &tables,
+            &[],
             &mut footnote_defs,
             &delimiter_arena,
+            &cancellation,
             0,
         );
         subject.scanner.pos = 1;

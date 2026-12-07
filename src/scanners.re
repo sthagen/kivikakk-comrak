@@ -73,7 +73,7 @@ pub fn open_block_directive_fence(s: &str) -> Option<usize> {
     let mut ctxmarker = 0;
     let len = s.len();
 /*!re2c
-    [:]{3,} / [^:\r\n\xff]*[\r\n\xff] { return Some(cursor); }
+    [:]{3,} / ([^:\r\n\xff][^\r\n\xff]*)? [\r\n\xff] { return Some(cursor); }
     * { return None; }
 */
 }
@@ -169,17 +169,17 @@ pub fn html_block_end_5(s: &str) -> bool {
 */
 }
 
-pub fn alert_start(s: &str) -> Option<crate::nodes::AlertType> {
+pub fn alert_type(s: &str) -> Option<(crate::nodes::AlertType, usize)> {
     let mut cursor = 0;
     let mut marker = 0;
     let len = s.len();
 
 /*!re2c
-    [>]{1,} ' [!note]' { return Some(crate::nodes::AlertType::Note); }
-    [>]{1,} ' [!tip]' { return Some(crate::nodes::AlertType::Tip); }
-    [>]{1,} ' [!important]' { return Some(crate::nodes::AlertType::Important); }
-    [>]{1,} ' [!warning]' { return Some(crate::nodes::AlertType::Warning); }
-    [>]{1,} ' [!caution]' { return Some(crate::nodes::AlertType::Caution); }
+    '[!note]' { return Some((crate::nodes::AlertType::Note, cursor)); }
+    '[!tip]' { return Some((crate::nodes::AlertType::Tip, cursor)); }
+    '[!important]' { return Some((crate::nodes::AlertType::Important, cursor)); }
+    '[!warning]' { return Some((crate::nodes::AlertType::Warning, cursor)); }
+    '[!caution]' { return Some((crate::nodes::AlertType::Caution, cursor)); }
     * { return None; }
 */
 }
@@ -398,12 +398,12 @@ pub fn ipv6_relaxed_url_start(s: &str) -> Option<usize> {
 /*!re2c
 
     table_spoiler = ['|']['|'];
-    table_spacechar = [ \t\v\f];
+    table_spacechar = [ \t];
     table_newline = ([\r][\n]|[\r\n]);
 
     table_delimiter = (table_spacechar*[:]?[-]+[:]?table_spacechar*);
-    table_cell = (escaped_char|[^\xff|\r\n])+;
-    table_cell_spoiler = (escaped_char|table_spoiler|[^\xff|\r\n])+;
+    table_cell = ([\\][^\xff\r\n]|[^\xff|\r\n\\])+ [\\]? | [\\];
+    table_cell_spoiler = ([\\][^\xff\r\n]|table_spoiler|[^\xff|\r\n\\])+ [\\]? | [\\];
 
 */
 
@@ -459,39 +459,6 @@ pub fn table_row_end(s: &str) -> Option<usize> {
 */
 }
 
-#[cfg(feature = "shortcodes")]
-pub fn shortcode(s: &str) -> Option<usize> {
-    let mut cursor = 0;
-    let mut marker = 0;
-    let len = s.len();
-/*!re2c
-    [A-Za-z0-9+_-]+ [:] { return Some(cursor); }
-    * { return None; }
-*/
-}
-
-pub fn open_multiline_block_quote_fence(s: &str) -> Option<usize> {
-    let mut cursor = 0;
-    let mut marker = 0;
-    let mut ctxmarker = 0;
-    let len = s.len();
-/*!re2c
-    [>]{3,} / [ \t]*[\r\n\xff] { return Some(cursor); }
-    * { return None; }
-*/
-}
-
-pub fn close_multiline_block_quote_fence(s: &str) -> Option<usize> {
-    let mut cursor = 0;
-    let mut marker = 0;
-    let mut ctxmarker = 0;
-    let len = s.len();
-/*!re2c
-    [>]{3,} / [ \t]*[\r\n\xff] { return Some(cursor); }
-    * { return None; }
-*/
-}
-
 // Returns the length of the match, the tasklist item contents, and the range of
 // the tasklist item match.
 // The match is not guaranteed to be one byte or one "character" long; the
@@ -501,8 +468,7 @@ pub fn tasklist(s: &str) -> Option<(usize, &str, std::ops::Range<usize>)> {
     let mut marker = 0;
     let len = s.len();
 
-    let t1;
-    let mut t2;
+    let mut t;
 /*!stags:re2c format = 'let mut @@{tag} = 0;'; */
 
 /*!local:re2c
@@ -510,21 +476,36 @@ pub fn tasklist(s: &str) -> Option<(usize, &str, std::ops::Range<usize>)> {
     re2c:define:YYSHIFTSTAG = "@@{tag} = (@@{tag} as isize + @@{shift}) as usize;";
     re2c:tags = 2;
 
-    spacechar* [[] @t1 [^\xff\r\n\]]+ @t2 [\]] (spacechar | [\xff]) {
+    [[] [^\xff\r\n\]]+ @t [\]] ([ \t] | [\xff]) {
         if cursor == len + 1 {
             cursor -= 1;
         }
-        return Some((cursor, &s[t1..t2], t1..t2));
+        return Some((cursor, &s[1..t], 1..t));
     }
     * { return None; }
 */
 }
 
-pub fn description_item_start(s: &str) -> Option<usize> {
+pub enum EntityType {
+    Named,
+    Decimal,
+    Hexadecimal,
+}
+
+/*!re2c
+    entity_named = [0-9A-Za-z];
+    entity_dec   = [0-9];
+    entity_hex   = [0-9A-Fa-f];
+*/
+
+pub fn entity(s: &str) -> Option<(EntityType, usize, &str)> {
     let mut cursor = 0;
+    let mut marker = 0;
     let len = s.len();
 /*!re2c
-    [:~] ([ \t]+) { return Some(cursor); }
+    "&#" entity_dec{1,7}     ";" { return Some((EntityType::Decimal, cursor, &s[2..(cursor - 1)])); }
+    "&#" 'x' entity_hex{1,6} ";" { return Some((EntityType::Hexadecimal, cursor, &s[3..(cursor - 1)])); }
+    "&" entity_named{2,32}   ";" { return Some((EntityType::Named, cursor, &s[1..(cursor - 1)])); }
     * { return None; }
 */
 }
@@ -599,49 +580,6 @@ pub fn phoenix_self_closing_tag_end(s: &str) -> Option<usize> {
             _ => i += 1,
         }
     }
-    None
-}
-
-#[cfg(feature = "phoenix_heex")]
-pub fn phoenix_directive(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = s.len();
-
-    if s.len() < 4 || bytes[0] != b'<' || bytes[1] != b'%' {
-        return None;
-    }
-
-    if bytes[2] == b'!' && s.len() >= 7 {
-        let mut cursor = 0;
-        let mut marker = 0;
-/*!re2c
-        '<%!--' ([^\xff-] | '-' [^\xff-] | '--' [^\xff%])* '--%>' { return Some(cursor); }
-        * { return None; }
-*/
-    }
-
-    if bytes[2] == b'#' {
-        let mut cursor = 0;
-        let mut marker = 0;
-/*!re2c
-        '<%#' ([^\xff%] | '%' [^\xff>])* '%>' { return Some(cursor); }
-        * { return None; }
-*/
-    }
-
-    let mut cursor = 2;
-    while cursor + 1 < len {
-        match bytes[cursor] {
-            b'"' | b'\'' => {
-                cursor = crate::strings::skip_quoted_string(s, cursor + 1, bytes[cursor]);
-            }
-            b'%' if bytes[cursor + 1] == b'>' => {
-                return Some(cursor + 2);
-            }
-            _ => cursor += 1,
-        }
-    }
-
     None
 }
 

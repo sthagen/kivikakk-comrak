@@ -1,9 +1,9 @@
 //! This example shows how to implement a syntax highlighter plugin.
 
-use comrak::adapters::SyntaxHighlighterAdapter;
+use comrak::adapters::{SyntaxHighlightMeta, SyntaxHighlighterAdapter};
 use comrak::{Options, markdown_to_html_with_plugins, options};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
 #[derive(Debug, Copy, Clone)]
@@ -21,22 +21,22 @@ impl SyntaxHighlighterAdapter for PotatoSyntaxAdapter {
     fn write_highlighted(
         &self,
         output: &mut dyn Write,
-        lang: Option<&str>,
-        code: &str,
+        highlight: &SyntaxHighlightMeta<'_>,
     ) -> fmt::Result {
+        let lang = highlight.lang;
+        let code = highlight.code;
         write!(
             output,
             "<span class=\"potato-{}\">{}</span><span class=\"size-{}\">potato</span>",
-            lang.unwrap(),
-            code,
-            self.potato_size
+            lang, code, self.potato_size
         )
     }
 
     fn write_pre_tag(
         &self,
         output: &mut dyn Write,
-        attributes: HashMap<&'static str, Cow<str>>,
+        _highlight: &SyntaxHighlightMeta<'_>,
+        attributes: BTreeMap<&str, Cow<str>>,
     ) -> fmt::Result {
         if attributes.contains_key("lang") {
             write!(output, "<pre lang=\"{}\">", attributes["lang"])
@@ -48,7 +48,8 @@ impl SyntaxHighlighterAdapter for PotatoSyntaxAdapter {
     fn write_code_tag(
         &self,
         output: &mut dyn Write,
-        attributes: HashMap<&'static str, Cow<str>>,
+        _highlight: &SyntaxHighlightMeta<'_>,
+        attributes: BTreeMap<&str, Cow<str>>,
     ) -> fmt::Result {
         if attributes.contains_key("class") {
             write!(output, "<code class=\"{}\">", attributes["class"])

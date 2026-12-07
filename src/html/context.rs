@@ -1,4 +1,4 @@
-use crate::html::{self, Anchorizer};
+use crate::html::{self, Anchorizer, BlockIds, TableCellIndexer};
 use crate::{Options, options::Plugins};
 
 use std::cell::Cell;
@@ -25,6 +25,8 @@ pub struct Context<'o, 'c, T = ()> {
 
     pub(super) footnote_ix: u32,
     pub(super) written_footnote_ix: u32,
+    pub(super) table_cell_indexer: TableCellIndexer,
+    pub(super) block_ids: BlockIds,
 }
 
 impl<'o, 'c, T> Context<'o, 'c, T> {
@@ -45,6 +47,8 @@ impl<'o, 'c, T> Context<'o, 'c, T> {
             footnote_ix: 0,
             written_footnote_ix: 0,
             current_heading_text: None,
+            table_cell_indexer: TableCellIndexer::default(),
+            block_ids: BlockIds::default(),
         }
     }
 
@@ -68,6 +72,10 @@ impl<'o, 'c, T> Context<'o, 'c, T> {
         if self.options.render.compact_html {
             return Ok(());
         }
+        self.ensure_lf()
+    }
+
+    pub(super) fn ensure_lf(&mut self) -> fmt::Result {
         if !self.last_was_lf.get() {
             self.write_str("\n")?;
         }

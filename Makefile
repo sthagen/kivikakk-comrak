@@ -6,6 +6,31 @@ src/scanners.rs: src/scanners.re
 	re2rust -W -Werror -i --no-generation-date -o $@ $<
 	cargo fmt
 
+FUZZ_JOBS:=6
+FUZZ_ARGS:=
+
+public-api:
+	cargo public-api --all-features -s > ${ROOT}/public-api.txt
+
+FUZZ_SANITIZER:=none
+FUZZ_BUILD_ARGS:=
+FUZZ_WORK:=RUSTFLAGS=-Cinstrument-coverage LLVM_PROFILE_FILE=/dev/null
+
+fuzz-build-%:
+	cd ${ROOT}/fuzz && \
+	${FUZZ_ENV} cargo fuzz build --sanitizer ${FUZZ_SANITIZER} ${FUZZ_BUILD_ARGS} $*
+
+fuzz-%:
+	cd ${ROOT}/fuzz && \
+	${FUZZ_ENV} cargo fuzz run -j${FUZZ_JOBS} --sanitizer ${FUZZ_SANITIZER} ${FUZZ_BUILD_ARGS} $* -- ${FUZZ_TARGET_ARGS} ${FUZZ_ARGS}
+
+fuzz-sourcepos: FUZZ_TARGET_ARGS:=-dict=${ROOT}/fuzz/sourcepos.dict
+fuzz-quadratic fuzz-build-quadratic: FUZZ_ENV:=${FUZZ_WORK}
+
+fuzz-test:
+	cd ${ROOT}/fuzz && \
+	${FUZZ_WORK} cargo test --release --locked --test work --test scaling
+
 bench:
 	cargo build --release
 	(cd vendor/cmark-gfm/; make bench PROG=../../target/release/comrak)

@@ -9,7 +9,173 @@ use super::*;
 fn commonmark_removes_redundant_strong() {
     let input = "This is **something **even** better**";
     let output = "This is **something even better**\n";
-    commonmark(input, output, None);
+    let mut options = Options::default();
+    options.render.gfm_quirks = true;
+    commonmark(input, output, Some(&options));
+}
+
+#[test_case(
+    "This is **something **even** better**",
+    "This is **something **even** better**\n",
+    "<p>This is <strong>something <strong>even</strong> better</strong></p>\n"
+)]
+#[test_case(
+    "****a****",
+    "****a****\n",
+    "<p><strong><strong>a</strong></strong></p>\n"
+)]
+#[test_case(
+    "**__a__**",
+    "****a****\n",
+    "<p><strong><strong>a</strong></strong></p>\n"
+)]
+fn commonmark_keeps_nested_strong(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
+}
+
+#[test_case("**_a_**", "**_a_**\n", "<p><strong><em>a</em></strong></p>\n")]
+#[test_case("_**a**_", "***a***\n", "<p><em><strong>a</strong></em></p>\n")]
+#[test_case("*_a_*", "*_a_*\n", "<p><em><em>a</em></em></p>\n")]
+#[test_case(
+    "**_**a**_**",
+    "**_**a**_**\n",
+    "<p><strong><em><strong>a</strong></em></strong></p>\n"
+)]
+#[test_case(
+    "***_a_***",
+    "***_a_***\n",
+    "<p><em><strong><em>a</em></strong></em></p>\n"
+)]
+#[test_case("**_a_ b**", "***a* b**\n", "<p><strong><em>a</em> b</strong></p>\n")]
+#[test_case(
+    "foo***bar***baz",
+    "foo***bar***baz\n",
+    "<p>foo<em><strong>bar</strong></em>baz</p>\n"
+)]
+#[test_case("*a*_b_", "*a*_b_\n", "<p><em>a</em><em>b</em></p>\n")]
+#[test_case(
+    "**a**__b__",
+    "**a**__b__\n",
+    "<p><strong>a</strong><strong>b</strong></p>\n"
+)]
+#[test_case("*a*__b__", "*a*__b__\n", "<p><em>a</em><strong>b</strong></p>\n")]
+#[test_case("*a.*_b_", "*a.*_b_\n", "<p><em>a.</em><em>b</em></p>\n")]
+fn commonmark_emphasis_delimiters_remain_apart(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
+}
+
+#[test_case(
+    "-   a\n\n  <div>\n",
+    "-  a\n\n  <div>\n",
+    "<ul>\n<li>a</li>\n</ul>\n  <div>\n"
+)]
+#[test_case(
+    "1.  a\n\n   <!-- x -->\n",
+    "1.  a\n\n   <!-- x -->\n",
+    "<ol>\n<li>a</li>\n</ol>\n   <!-- x -->\n"
+)]
+#[test_case(
+    "> -   a\n>\n>   <div>\n",
+    "> -  a\n> \n>   <div>\n",
+    "<blockquote>\n<ul>\n<li>a</li>\n</ul>\n  <div>\n</blockquote>\n"
+)]
+#[test_case(
+    "- a\n-   b\n\n  <div>\n",
+    "- a\n-  b\n\n  <div>\n",
+    "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n  <div>\n"
+)]
+fn commonmark_indented_html_block_remains_after_list(input: &str, cm: &str, expected: &str) {
+    let mut options = Options::default();
+    options.render.r#unsafe = true;
+    commonmark(input, cm, Some(&options));
+    html_opts!([render.r#unsafe], input, expected);
+}
+
+#[test_case("a\nb\n-\n", "a\nb\n---\n", "<h2>a\nb</h2>\n")]
+#[test_case("a  \nb\n===\n", "a\\\nb\n===\n", "<h1>a<br />\nb</h1>\n")]
+#[test_case(
+    "> a\n> b\n> ---\n",
+    "> a\n> b\n> ---\n",
+    "<blockquote>\n<h2>a\nb</h2>\n</blockquote>\n"
+)]
+#[test_case("a\n===\n", "# a\n", "<h1>a</h1>\n")]
+fn commonmark_multiline_heading_stays_setext(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
+}
+
+#[test]
+fn commonmark_heading_with_multiline_inline_html_stays_setext() {
+    let input = "a <!--\nb\n-->\n===\n";
+    commonmark(input, input, None);
+    html_opts!([render.r#unsafe], input, "<h1>a <!--\nb\n--></h1>\n");
+}
+
+#[test_case(
+    "-\n\n- a\n",
+    "- \n\n- a\n",
+    "<ul>\n<li></li>\n<li>\n<p>a</p>\n</li>\n</ul>\n"
+)]
+#[test_case(
+    "- -\n\n  - a\n",
+    "- - \n  \n  - a\n",
+    "<ul>\n<li>\n<ul>\n<li></li>\n<li>\n<p>a</p>\n</li>\n</ul>\n</li>\n</ul>\n"
+)]
+#[test_case(
+    "- a\n\n  - b\n",
+    "- a\n  \n  - b\n",
+    "<ul>\n<li>\n<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n"
+)]
+#[test_case(
+    "- - a\n\n  - b\n  c\n",
+    "- - a\n  \n  - b\n    c\n",
+    "<ul>\n<li>\n<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b\nc</p>\n</li>\n</ul>\n</li>\n</ul>\n"
+)]
+fn commonmark_list_gaps_after_their_container(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
+}
+
+#[test_case(
+    "- a\n  ```\n  code\n  ```\n",
+    "- a\n  ```\n  code\n  ```\n",
+    "<ul>\n<li>a\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n"
+)]
+#[test_case(
+    "    one\n```\ntwo\n```\n",
+    "    one\n\n```\ntwo\n```\n",
+    "<pre><code>one\n</code></pre>\n<pre><code>two\n</code></pre>\n"
+)]
+#[test_case(
+    "a\n\n    code\n",
+    "a\n\n    code\n",
+    "<p>a</p>\n<pre><code>code\n</code></pre>\n"
+)]
+fn commonmark_code_block_fences_when_indent_would_merge(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
+}
+
+#[test_case(
+    "```a&amp;amp;b\nx\n```\n",
+    "```a&amp;amp;b\nx\n```\n",
+    "<pre><code class=\"language-a&amp;amp;b\">x\n</code></pre>\n"
+)]
+#[test_case(
+    "```a\\\\*b\nx\n```\n",
+    "```a\\\\*b\nx\n```\n",
+    "<pre><code class=\"language-a\\*b\">x\n</code></pre>\n"
+)]
+#[test_case(
+    "~~~a`b&#10;c\nx\n~~~\n",
+    "~~~a`b&#10;c\nx\n~~~\n",
+    "<pre><code class=\"language-a`b\">x\n</code></pre>\n"
+)]
+fn commonmark_code_block_escapes_info_string(input: &str, cm: &str, expected: &str) {
+    commonmark(input, cm, None);
+    html(input, expected);
 }
 
 #[test]
@@ -37,6 +203,26 @@ fn commonmark_avoids_spurious_backslash() {
 }
 
 #[test]
+fn commonmark_escapes_entity_across_text_nodes() {
+    let arena = Arena::new();
+    let options = Options::default();
+    let empty = LineColumn { line: 0, column: 0 };
+
+    let ast = |val: NodeValue| arena.alloc(Ast::new(val, empty).into());
+    let root = ast(NodeValue::Document);
+
+    let p = ast(NodeValue::Paragraph);
+    p.append(ast(NodeValue::Text("&".into())));
+    p.append(ast(NodeValue::Text("amp;".into())));
+    root.append(p);
+
+    let mut output = String::new();
+    cm::format_document(root, &options, &mut output).unwrap();
+
+    compare_strs(&output, "\\&amp;\n", "rendered", "<synthetic>");
+}
+
+#[test]
 fn commonmark_renders_single_list_item() {
     let arena = Arena::new();
     let options = Options::default();
@@ -47,7 +233,7 @@ fn commonmark_renders_single_list_item() {
         start: 1,
         ..Default::default()
     };
-    let list = ast(NodeValue::List(list_options));
+    let list = ast(NodeValue::List(list_options.clone()));
     let item = ast(NodeValue::Item(list_options));
     let p = ast(NodeValue::Paragraph);
     p.append(ast(NodeValue::Text("Item 1".into())));
@@ -59,7 +245,7 @@ fn commonmark_renders_single_list_item() {
 }
 
 #[test_case("$$x^2$$ and $1 + 2$ and $`y^2`$", "$$x^2$$ and $1 + 2$ and $`y^2`$\n")]
-#[test_case("$$\nx^2\n$$", "$$\nx^2\n$$\n")]
+#[test_case("$$\nx^2\n$$", "$$ x^2 $$\n")]
 #[test_case("```math\nx^2\n```", "```math\nx^2\n```\n")]
 fn commonmark_math(markdown: &str, cm: &str) {
     let mut options = Options::default();
@@ -70,7 +256,7 @@ fn commonmark_math(markdown: &str, cm: &str) {
 }
 
 #[test_case("\\(x^2\\) and \\[y^2\\]", "\\(x^2\\) and \\[y^2\\]\n")]
-#[test_case("\\[\nx^2\n\\]", "\\[\nx^2\n\\]\n")]
+#[test_case("\\[\nx^2\n\\]", "\\[ x^2 \\]\n")]
 fn commonmark_latex_math(markdown: &str, cm: &str) {
     let mut options = Options::default();
     options.extension.math_latex = true;
@@ -87,13 +273,47 @@ fn commonmark_latex_math_with_dollars_enabled(markdown: &str, cm: &str) {
     commonmark(markdown, cm, Some(&options));
 }
 
-#[test_case("This [[url]] that", "This [[url|url]] that\n")]
-#[test_case("This [[url|link label]] that", "This [[url|link%20label]] that\n")]
+#[test_case("This [[url]] that", "This [[url]] that\n")]
+#[test_case("This [[url|link label]] that", "This [[url|link label]] that\n")]
+#[test_case("[[a\\|b|c\\]d]]", "[[a\\|b|c\\]d]]\n")]
+#[test_case("[[a&amp;amp;b]] [[a\\b]]", "[[a&amp;amp;b]] [[a\\\\b]]\n")]
+#[test_case("[[a\nb|c\nd]]", "[[a&#10;b|c d]]\n")]
+#[test_case("![[a|b]]", "![[a|b]]\n")]
 fn commonmark_wikilinks(markdown: &str, cm: &str) {
     let mut options = Options::default();
     options.extension.wikilinks_title_before_pipe = true;
 
     commonmark(markdown, cm, Some(&options));
+}
+
+#[test_case("This [[url]] that", "This [[url]] that\n")]
+#[test_case("[[url|link label]]", "[[url|link label]]\n")]
+#[test_case("[[a\\|b|c\\]d]]", "[[a\\|b|c\\]d]]\n")]
+#[test_case("[[a\nb|c\nd]]", "[[a b|c&#10;d]]\n")]
+#[test_case("[[a|b *c*]]", "[[a|b \\*c\\*]]\n")]
+fn commonmark_wikilinks_title_after_pipe(markdown: &str, cm: &str) {
+    let mut options = Options::default();
+    options.extension.wikilinks_title_after_pipe = true;
+
+    commonmark(markdown, cm, Some(&options));
+}
+
+#[test]
+fn commonmark_wikilinks_in_table() {
+    let mut options = Options::default();
+    options.extension.wikilinks_title_after_pipe = true;
+    options.extension.table = true;
+
+    commonmark(
+        "| a |\n| - |\n| [[b\\|c]] [[d]] |\n",
+        "| a |\n| --- |\n| [[b\\|c]] [[d]] |\n",
+        Some(&options),
+    );
+}
+
+#[test]
+fn commonmark_link_url_control_character() {
+    commonmark("[x](<a\tb>)\n", "[x](a%09b)\n", None);
 }
 #[test]
 fn commonmark_relist() {
@@ -209,4 +429,114 @@ fn entity_roundtrips_fooled_by_whitespace(markdown: &str) {
     html::format_document(roundtripped_root, &options, &mut roundtripped_html).unwrap();
 
     assert_eq!(original_html, roundtripped_html);
+}
+
+#[test]
+fn commonmark_keeps_blank_lines_in_containers_in_tight_lists() {
+    commonmark(
+        "- > a\n  >\n  > b\n- c\n",
+        "- > a\n  > \n  > b\n- c\n",
+        None,
+    );
+    commonmark("- a\n  > b\n- c\n", "- a\n  > b\n- c\n", None);
+
+    let mut options = Options::default();
+    options.extension.alerts = true;
+    commonmark(
+        "1. > [!note]\n   > a\n   >\n   > b\n2. c\n",
+        "1. > [!NOTE]\n   > a\n   > \n   > b\n2. c\n",
+        Some(&options),
+    );
+}
+
+#[test]
+fn commonmark_prefixes_blank_line_after_block_ending_in_newline() {
+    commonmark(
+        "> a\n>\n>     code\n> e\n",
+        "> a\n> \n>     code\n> \n> e\n",
+        None,
+    );
+    commonmark(
+        "> a\n>\n> <div>\n> </div>\n>\n> e\n",
+        "> a\n> \n> <div>\n> </div>\n> \n> e\n",
+        None,
+    );
+}
+
+#[track_caller]
+fn commonmark_reads_back(input: &str, expected: &str, options: &Options) {
+    commonmark(input, expected, Some(options));
+    assert_eq!(
+        markdown_to_html(expected, options),
+        markdown_to_html(input, options)
+    );
+}
+
+#[test]
+fn commonmark_indents_lazy_continuations() {
+    let options = Options::default();
+    let quotes = "> ".repeat(40);
+
+    commonmark_reads_back(
+        &format!("{quotes}a\nb\n"),
+        &format!("{quotes}a\n    b\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("10. {quotes}a\nb\n"),
+        &format!("10. {quotes}a\n        b\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("> - {quotes}a\nb\n"),
+        &format!("> - {quotes}a\n    b\n"),
+        &options,
+    );
+}
+
+#[test]
+fn commonmark_lazy_continuations_stay_in_their_paragraph() {
+    let mut options = Options::default();
+    options.render.r#unsafe = true;
+    let quotes = "> ".repeat(40);
+
+    commonmark_reads_back(
+        &format!("{quotes}a\n{quotes}<b>\n"),
+        &format!("{quotes}a\n    <b>\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("{quotes}a <!--\n{quotes}*\n{quotes}-->\n"),
+        &format!("{quotes}a <!--\n    *\n    -->\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("- {quotes}a <!--\n  {quotes}*\n  {quotes}-->\n"),
+        &format!("- {quotes}a <!--\n      *\n      -->\n"),
+        &options,
+    );
+}
+
+#[cfg(feature = "phoenix_heex")]
+#[test]
+fn commonmark_lazy_continuations_stay_in_their_paragraph_before_heex() {
+    let mut options = Options::default();
+    options.extension.phoenix_heex = true;
+    let quotes = "> ".repeat(40);
+
+    commonmark_reads_back(
+        &format!("{quotes}a\n{quotes}{{x}}\n"),
+        &format!("{quotes}a\n    {{x}}\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("{quotes}a\n{quotes}<%= x %>\n"),
+        &format!("{quotes}a\n    <%= x %>\n"),
+        &options,
+    );
+    commonmark_reads_back(
+        &format!("{quotes}a {{\n{quotes}{{x}}\n{quotes}}}\n"),
+        &format!("{quotes}a {{\n    {{x}}\n    }}\n"),
+        &options,
+    );
 }

@@ -1,5 +1,9 @@
+use std::collections::HashSet;
 use std::mem;
 
+use rustc_hash::FxHashSet;
+
+use crate::entity;
 use crate::nodes::Attributes;
 
 #[derive(Default)]
@@ -10,7 +14,31 @@ enum Kind {
     Pair(String),
 }
 
+#[derive(Default)]
+struct BareBraces {
+    offsets: Vec<usize>,
+    settled: usize,
+}
+
+impl BareBraces {
+    fn settle(&mut self) {
+        self.settled = self.offsets.len();
+    }
+
+    fn into_settled(mut self) -> Vec<usize> {
+        self.offsets.truncate(self.settled);
+        self.offsets
+    }
+}
+
 pub fn parse(input: &str) -> Option<(Attributes, usize)> {
+    parse_noting_bare_braces(input, &mut BareBraces::default())
+}
+
+fn parse_noting_bare_braces(
+    input: &str,
+    bare_braces: &mut BareBraces,
+) -> Option<(Attributes, usize)> {
     let mut ci = input.char_indices();
     if ci.next()?.1 != '{' {
         return None;
@@ -31,12 +59,19 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
 
     let mut state = State::Betwixt;
     let mut attrs = Attributes::default();
+    let mut skip_to = 0;
 
     // We permit ' ' | '\t' | '\r' | '\n' between/around attributes in the braces.
     // Is ASCII whitespace also '\v' | '\f'? Does anyone mind?
 
     loop {
-        let (i, c) = ci.next()?;
+        let Some((i, c)) = ci.next() else {
+            bare_braces.settle();
+            return None;
+        };
+        if i < skip_to {
+            continue;
+        }
 
         loop {
             match state {
@@ -49,11 +84,14 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
                         state = State::Value(Kind::Class, String::new(), Quote::Bare);
                         break;
                     }
-                    'a'..='z' | 'A'..='Z' => {
+                    'a'..='z' | 'A'..='Z' | '_' | ':' => {
                         state = State::Key(c.to_string());
                         break;
                     }
-                    '}' => return Some((attrs, i + 1)),
+                    '}' => {
+                        dedupe_pairs(&mut attrs.pairs);
+                        return Some((attrs, i + 1));
+                    }
                     ' ' | '\t' | '\r' | '\n' => break,
                     _ => return None,
                 },
@@ -61,6 +99,15 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
                     '"' if value.is_empty() => {
                         state = State::Value(mem::take(kind), mem::take(value), Quote::Quoted);
                         break;
+                    }
+                    ' ' | '\t' | '\r' | '\n' | '}' => {
+                        if value.is_empty() {
+                            return None;
+                        }
+                        parse_attribute_value(kind, value, &mut attrs);
+                        bare_braces.settle();
+                        state = State::Betwixt;
+                        // handle in loop
                     }
                     // An id can contain [literally anything] in HTML5, just so long as it's non-empty.
                     // Consider looking at how Pandoc parses this part.
@@ -73,13 +120,16 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
                         value.push(c);
                         break;
                     }
-                    ' ' | '\t' | '\r' | '\n' | '}' => {
-                        if value.is_empty() {
-                            return None;
+                    '&' if matches!(kind, Kind::Pair(_)) => {
+                        skip_to = push_entity(input, i, value);
+                        break;
+                    }
+                    _ if matches!(kind, Kind::Pair(_)) && is_unquoted_value_char(c) => {
+                        if c == '{' {
+                            bare_braces.offsets.push(i);
                         }
-                        parse_attribute_value(kind, value, &mut attrs);
-                        state = State::Betwixt;
-                        // handle in loop
+                        value.push(c);
+                        break;
                     }
                     _ => return None,
                 },
@@ -92,6 +142,10 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
                     '\\' => {
                         state =
                             State::Value(mem::take(kind), mem::take(value), Quote::QuotedEscaped);
+                        break;
+                    }
+                    '&' => {
+                        skip_to = push_entity(input, i, value);
                         break;
                     }
                     _ => {
@@ -133,12 +187,96 @@ pub fn parse(input: &str) -> Option<(Attributes, usize)> {
     }
 }
 
+fn is_unquoted_value_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | '=' | '<' | '>' | '`' | '}')
+}
+
+fn push_entity(input: &str, i: usize, value: &mut String) -> usize {
+    match entity::unescape(&input[i..]) {
+        Some((decoded, len)) => {
+            value.push_str(&decoded);
+            i + len
+        }
+        None => {
+            value.push('&');
+            i + 1
+        }
+    }
+}
+
 fn parse_attribute_value(kind: &mut Kind, value: &mut String, attrs: &mut Attributes) {
     match kind {
         Kind::Id => attrs.id = Some(mem::take(value)),
-        Kind::Class => attrs.classes.push(mem::take(value)),
-        Kind::Pair(key) => attrs.pairs.push((mem::take(key), mem::take(value))),
+        Kind::Class => add_class(attrs, mem::take(value)),
+        Kind::Pair(key) => set_pair(attrs, mem::take(key), mem::take(value)),
     };
+}
+
+fn add_class(attrs: &mut Attributes, class: String) {
+    if !class.is_empty() {
+        attrs.classes.push(class);
+    }
+}
+
+fn set_pair(attrs: &mut Attributes, key: String, value: String) {
+    if key.eq_ignore_ascii_case("id") {
+        attrs.id = Some(value);
+    } else if key.eq_ignore_ascii_case("class") {
+        add_class(attrs, value);
+    } else {
+        attrs.pairs.push((key, value));
+    }
+}
+
+fn dedupe_pairs(pairs: &mut Vec<(String, String)>) {
+    let mut seen = HashSet::new();
+    let mut kept: Vec<_> = pairs
+        .drain(..)
+        .rev()
+        .filter(|(key, _)| seen.insert(key.to_ascii_lowercase()))
+        .collect();
+    kept.reverse();
+    *pairs = kept;
+}
+
+#[derive(Default)]
+pub struct RejectedOpeners(FxHashSet<usize>);
+
+fn parse_sanctioned(
+    input: &str,
+    offset: usize,
+    rejected: &mut RejectedOpeners,
+) -> Option<(Attributes, usize)> {
+    if rejected.0.contains(&offset) {
+        return None;
+    }
+
+    let mut bare_braces = BareBraces::default();
+    let parsed = parse_noting_bare_braces(&input[offset..], &mut bare_braces);
+    if parsed.is_none() {
+        rejected
+            .0
+            .extend(bare_braces.into_settled().into_iter().map(|i| offset + i));
+    }
+    parsed
+}
+
+pub fn parse_chained(
+    input: &str,
+    offset: usize,
+    rejected: &mut RejectedOpeners,
+) -> Option<(Attributes, usize)> {
+    let (mut attrs, mut i) = parse_sanctioned(input, offset, rejected)?;
+    while let Some((more, j)) = parse_sanctioned(input, offset + i, rejected) {
+        if more.id.is_some() {
+            attrs.id = more.id;
+        }
+        attrs.classes.extend(more.classes);
+        attrs.pairs.extend(more.pairs);
+        i += j;
+    }
+    dedupe_pairs(&mut attrs.pairs);
+    Some((attrs, i))
 }
 
 /// Use this only in contexts where there can *not* be any following text
@@ -178,33 +316,18 @@ pub fn parse_off(content: &mut String) -> Option<Attributes> {
                         break;
                     }
                     '{' => {
-                        let (attrs, j) = parse(&content[i..])?;
-
-                        // We can't transition into Within without setting `end`.
-                        // If these don't match up, something is Bad.
-                        if i + j != end.unwrap() {
-                            return None;
+                        let kept = content[..i].trim_end().len();
+                        if kept == i && i > 0 {
+                            break;
                         }
 
-                        // Either there's nothing left (fine!) ORRRRR there's *at least*
-                        // one (but possibly multiple) whitespace, which we truncate.
-                        let Some((mut i, c)) = ci.next() else {
-                            content.truncate(i);
-                            return Some(attrs);
+                        let Some((attrs, _)) =
+                            parse(&content[i..]).filter(|&(_, j)| i + j == end.unwrap())
+                        else {
+                            break;
                         };
 
-                        if !c.is_whitespace() {
-                            return None;
-                        }
-
-                        for (i2, c) in ci {
-                            if !c.is_whitespace() {
-                                break;
-                            }
-                            i = i2;
-                        }
-
-                        content.truncate(i);
+                        content.truncate(kept);
                         return Some(attrs);
                     }
                     _ => break,
@@ -330,11 +453,116 @@ mod tests {
         );
     }
 
+    fn classes(classes: &[&str]) -> Option<Attributes> {
+        Some(Attributes {
+            classes: classes.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        })
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Option<Attributes> {
+        Some(Attributes {
+            pairs: pairs
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn unquoted_values() {
+        let parsed = |input| parse(input).map(|(attrs, _)| attrs);
+        assert_eq!(parsed("{k=a/b+c#d}"), pairs(&[("k", "a/b+c#d")]));
+        assert_eq!(parsed("{k=café}"), pairs(&[("k", "café")]));
+        assert_eq!(parsed("{k=a{b\\c}"), pairs(&[("k", "a{b\\c")]));
+        assert_eq!(parsed("{k=a\'b}"), None);
+        assert_eq!(parsed("{k=a\"b}"), None);
+        assert_eq!(parsed("{k=a<b}"), None);
+        assert_eq!(parsed("{k=a`b}"), None);
+        assert_eq!(parsed("{k=a=b}"), None);
+        assert_eq!(parsed("{#a/b}"), None);
+        assert_eq!(parsed("{.a/b}"), None);
+    }
+
+    #[test]
+    fn keys() {
+        let parsed = |input| parse(input).map(|(attrs, _)| attrs);
+        assert_eq!(parsed("{_k=v :l=w}"), pairs(&[("_k", "v"), (":l", "w")]));
+        assert_eq!(parsed("{1k=v}"), None);
+        assert_eq!(parsed("{-k=v}"), None);
+    }
+
+    #[test]
+    fn entities() {
+        let parsed = |input| parse(input).map(|(attrs, _)| attrs);
+        assert_eq!(parsed("{k=a&amp;b}"), pairs(&[("k", "a&b")]));
+        assert_eq!(parsed("{k=\"v&#97;lue\"}"), pairs(&[("k", "value")]));
+        assert_eq!(parsed("{k=\"\\&amp;\"}"), pairs(&[("k", "&amp;")]));
+        assert_eq!(parsed("{k=a&b}"), pairs(&[("k", "a&b")]));
+        assert_eq!(
+            parsed("{#\"a&amp;b\"}"),
+            Some(Attributes {
+                id: Some("a&b".to_string()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(parsed("{#a&amp;b}"), None);
+    }
+
+    #[test]
+    fn conflicts() {
+        let parsed = |input| parse(input).map(|(attrs, _)| attrs);
+        assert_eq!(
+            parsed("{#a id=b k=1 K=2 .c class=\"d e\" class=\"\"}"),
+            Some(Attributes {
+                id: Some("b".to_string()),
+                classes: vec!["c".to_string(), "d e".to_string()],
+                pairs: vec![("K".to_string(), "2".to_string())],
+            })
+        );
+        assert_eq!(
+            parsed("{ID=a #b}"),
+            Some(Attributes {
+                id: Some("b".to_string()),
+                ..Default::default()
+            })
+        );
+    }
+
     fn assert_parse_off(input: &str, expected_str: &str, expected_attrs: Option<Attributes>) {
         let mut s = input.to_string();
         let attrs = parse_off(&mut s);
         assert_eq!(s, expected_str);
         assert_eq!(attrs, expected_attrs);
+    }
+
+    #[test]
+    fn settled_bare_braces_of_failed_parses_are_rejected() {
+        const TOKENS: [&str; 12] = [
+            "{", "}", "k", "=", ".", "#", " ", "\"", "\\", "&amp;", "[", "<",
+        ];
+        const LENGTH: u32 = 5;
+
+        let mut rejected = 0;
+        for n in 0..TOKENS.len().pow(LENGTH) {
+            let mut input = "{k=".to_string();
+            let mut n = n;
+            for _ in 0..LENGTH {
+                input.push_str(TOKENS[n % TOKENS.len()]);
+                n /= TOKENS.len();
+            }
+
+            let mut bare_braces = BareBraces::default();
+            if parse_noting_bare_braces(&input, &mut bare_braces).is_some() {
+                continue;
+            }
+            for i in bare_braces.into_settled() {
+                assert_eq!(parse(&input[i..]), None, "{input:?} at {i}");
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 0);
     }
 
     #[test]
@@ -350,6 +578,12 @@ mod tests {
         );
 
         assert_parse_off("Well!{#yay}", "Well!{#yay}", None);
+
+        assert_parse_off("hi {k=a{b}", "hi", pairs(&[("k", "a{b")]));
+        assert_parse_off("hi {k=a{.b}", "hi", pairs(&[("k", "a{.b")]));
+        assert_parse_off("hi {k=a {.b}", "hi {k=a", classes(&["b"]));
+        assert_parse_off("{.b}", "", classes(&["b"]));
+        assert_parse_off("hi\u{a0}{.b}", "hi", classes(&["b"]));
 
         assert_parse_off(
             "Well! {#okay} {Not really.}",

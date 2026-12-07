@@ -1,8 +1,9 @@
 use std::cmp;
 use std::fmt::{self, Write};
 
+use crate::html::TableCellIndexer;
 use crate::node_matches;
-use crate::nodes::{ListType, NodeCode, NodeMath, NodeValue};
+use crate::nodes::{CalloutFold, ListType, NodeCode, NodeMath, NodeTableRow, NodeValue};
 use crate::nodes::{Node, NodeHtmlBlock};
 use crate::parser::options::{Options, Plugins};
 
@@ -37,6 +38,7 @@ struct XmlFormatter<'o, 'c> {
     options: &'o Options<'c>,
     _plugins: &'o Plugins<'o>,
     indent: u32,
+    table_cell_indexer: TableCellIndexer,
 }
 
 impl<'o, 'c> XmlFormatter<'o, 'c> {
@@ -46,11 +48,25 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
             output,
             _plugins: plugins,
             indent: 0,
+            table_cell_indexer: TableCellIndexer::default(),
         }
     }
 
     fn escape(&mut self, buffer: &str) -> fmt::Result {
         crate::html::escape(self.output, buffer)
+    }
+
+    fn escape_attr(&mut self, buffer: &str) -> fmt::Result {
+        let mut last = 0;
+        for (i, byte) in buffer.as_bytes().iter().enumerate() {
+            if *byte == b'\t' {
+                crate::html::escape(self.output, &buffer[last..i])?;
+                self.output.write_str("&#9;")?;
+                last = i + 1;
+            }
+        }
+        crate::html::escape(self.output, &buffer[last..])?;
+        Ok(())
     }
 
     fn format(&mut self, node: Node<'_>, plain: bool) -> fmt::Result {
@@ -146,6 +162,7 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                 NodeValue::Code(NodeCode { ref literal, .. })
                 | NodeValue::HtmlBlock(NodeHtmlBlock { ref literal, .. })
                 | NodeValue::HtmlInline(ref literal)
+                | NodeValue::FrontMatter(ref literal)
                 | NodeValue::Raw(ref literal) => {
                     self.output.write_str(" xml:space=\"preserve\">")?;
                     self.escape(literal)?;
@@ -185,12 +202,13 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     }
                     write!(self.output, " tight=\"{}\"", nl.tight)?;
                 }
-                NodeValue::FrontMatter(_) => (),
                 NodeValue::BlockQuote => {}
                 NodeValue::MultilineBlockQuote(..) => {}
                 NodeValue::Item(..) => {}
                 NodeValue::DescriptionList => {}
-                NodeValue::DescriptionItem(..) => (),
+                NodeValue::DescriptionItem(ref ndi) => {
+                    write!(self.output, " tight=\"{}\"", ndi.tight)?;
+                }
                 NodeValue::DescriptionTerm => {}
                 NodeValue::DescriptionDetails => {}
                 NodeValue::Heading(ref nh) => {
@@ -199,10 +217,10 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                 NodeValue::CodeBlock(ref ncb) => {
                     if !ncb.info.is_empty() {
                         self.output.write_str(" info=\"")?;
-                        self.output.write_str(&ncb.info)?;
+                        self.escape_attr(&ncb.info)?;
                         self.output.write_str("\"")?;
 
-                        if ncb.info.eq("math") {
+                        if ncb.is_math(self.options) {
                             self.output.write_str(" math_style=\"display\"")?;
                         }
                     }
@@ -211,13 +229,13 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     write!(self.output, "</{}", ast.value.xml_node_name())?;
                     was_literal = true;
                 }
-                NodeValue::ThematicBreak => {}
+                NodeValue::ThematicBreak(..) => {}
                 NodeValue::Paragraph => {}
                 NodeValue::LineBreak => {}
                 NodeValue::SoftBreak => {}
-                NodeValue::Strong => {}
-                NodeValue::Emph => {}
-                NodeValue::Strikethrough => {}
+                NodeValue::Strong(..) => {}
+                NodeValue::Emph(..) => {}
+                NodeValue::Strikethrough(..) => {}
                 NodeValue::Highlight => {}
                 NodeValue::Insert => {}
                 NodeValue::Superscript => {}
@@ -228,11 +246,51 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     self.escape(&nl.title)?;
                     self.output.write_str("\"")?;
                 }
+                NodeValue::LinkReferenceDefinition(ref nlrd) => {
+                    self.output.write_str(" label=\"")?;
+                    self.escape(&nlrd.label)?;
+                    self.output.write_str("\" destination=\"")?;
+                    self.escape(&nlrd.url)?;
+                    self.output.write_str("\" title=\"")?;
+                    self.escape(&nlrd.title)?;
+                    self.output.write_str("\"")?;
+                }
                 NodeValue::Table(..) => {
                     // noop
                 }
                 NodeValue::TableRow(..) => {
                     // noop
+                }
+                #[cfg(feature = "grid_table")]
+                NodeValue::GridTable(ref ngt) => {
+                    self.output.write_str(" alignments=\"")?;
+                    for (i, column) in ngt.columns.iter().enumerate() {
+                        if i > 0 {
+                            self.output.write_str(" ")?;
+                        }
+                        self.output
+                            .write_str(column.alignment.xml_name().unwrap_or("none"))?;
+                    }
+                    self.output.write_str("\" widths=\"")?;
+                    for (i, column) in ngt.columns.iter().enumerate() {
+                        if i > 0 {
+                            self.output.write_str(" ")?;
+                        }
+                        write!(self.output, "{}", column.width)?;
+                    }
+                    self.output.write_str("\"")?;
+                }
+                #[cfg(feature = "grid_table")]
+                NodeValue::GridTableRow(section) => {
+                    write!(self.output, " section=\"{}\"", section.xml_name())?;
+                }
+                #[cfg(feature = "grid_table")]
+                NodeValue::GridTableCell(ref ngtc) => {
+                    write!(
+                        self.output,
+                        " column=\"{}\" colspan=\"{}\" rowspan=\"{}\"",
+                        ngtc.column, ngtc.colspan, ngtc.rowspan
+                    )?;
                 }
                 NodeValue::TableCell => {
                     let mut ancestors = node.ancestors().skip(1);
@@ -240,8 +298,12 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     let header_row = &ancestors.next().unwrap().data().value;
                     let table = &ancestors.next().unwrap().data().value;
 
-                    if let (NodeValue::TableRow(true), NodeValue::Table(nt)) = (header_row, table) {
-                        let ix = node.preceding_siblings().count() - 1;
+                    if let (
+                        NodeValue::TableRow(NodeTableRow { header: true }),
+                        NodeValue::Table(nt),
+                    ) = (header_row, table)
+                    {
+                        let ix = self.table_cell_indexer.index(node);
                         if let Some(xml_align) = nt.alignments[ix].xml_name() {
                             write!(self.output, " align=\"{}\"", xml_align)?;
                         }
@@ -284,16 +346,49 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     write!(self.output, "</{}", ast.value.xml_node_name())?;
                     was_literal = true;
                 }
+                NodeValue::MathBlock(ref math) => {
+                    self.output.write_str(" math_style=\"display\"")?;
+                    self.output.write_str(" xml:space=\"preserve\">")?;
+                    self.escape(&math.literal)?;
+                    write!(self.output, "</{}", ast.value.xml_node_name())?;
+                    was_literal = true;
+                }
                 NodeValue::WikiLink(ref nl) => {
                     self.output.write_str(" destination=\"")?;
                     self.escape(&nl.url)?;
+                    self.output.write_str("\"")?;
+                    self.output.write_str(" embed=\"")?;
+                    if nl.embed {
+                        self.output.write_str("true")?;
+                    } else {
+                        self.output.write_str("false")?;
+                    }
                     self.output.write_str("\"")?;
                 }
                 NodeValue::Underline => {}
                 NodeValue::Subscript => {}
                 NodeValue::SpoileredText => {}
                 NodeValue::EscapedTag(data) => {
-                    self.output.write_str(data)?;
+                    self.output.write_str(" tag=\"")?;
+                    self.escape(data)?;
+                    self.output.write_str("\"")?;
+                }
+                NodeValue::MultilineComment(ref nmc) => {
+                    self.output.write_str(" xml:space=\"preserve\">")?;
+                    self.escape(&nmc.literal)?;
+                    write!(self.output, "</{}", ast.value.xml_node_name())?;
+                    was_literal = true;
+                }
+                NodeValue::CommentInline(ref nci) => {
+                    self.output.write_str(" xml:space=\"preserve\">")?;
+                    self.escape(&nci.literal)?;
+                    write!(self.output, "</{}", ast.value.xml_node_name())?;
+                    was_literal = true;
+                }
+                NodeValue::BlockId(ref nb) => {
+                    self.output.write_str(" name=\"")?;
+                    self.escape(&nb.name)?;
+                    self.output.write_str("\"")?;
                 }
                 NodeValue::Alert(ref alert) => {
                     self.output.write_str(" type=\"")?;
@@ -311,6 +406,23 @@ impl<'o, 'c> XmlFormatter<'o, 'c> {
                     }
                 }
                 NodeValue::Subtext => {}
+                NodeValue::Callout(ref nc) => {
+                    self.output.write_str(" type=\"")?;
+                    self.escape_attr(&nc.callout_type)?;
+                    self.output.write_str("\"")?;
+                    if let Some(meta) = &nc.metadata {
+                        self.output.write_str(" metadata=\"")?;
+                        self.escape_attr(meta)?;
+                        self.output.write_str("\"")?;
+                    }
+                    let fold = match nc.fold {
+                        CalloutFold::None => "none",
+                        CalloutFold::Expanded => "expanded",
+                        CalloutFold::Collapsed => "collapsed",
+                    };
+                    write!(self.output, " fold=\"{}\"", fold)?;
+                }
+                NodeValue::CalloutTitle => {}
                 NodeValue::BlockDirective(ref nbd) => {
                     self.output.write_str(" info=\"")?;
                     self.escape(&nbd.info)?;

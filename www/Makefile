@@ -1,6 +1,4 @@
-all:
-	(cat header.html; comrak index.md --header-ids "" --smart -e footnotes; cat footer.html) > index.html
-
-deploy: all
-	mc cp * kala/comrak.ee/
-	mc cp --attr 'content-type=text/plain' Makefile kala/comrak.ee/
+deploy:
+	out=$$(nix build ..#www --no-link --print-out-paths) && \
+	mc cp --recursive $$out/ garage/comrak.ee/ && \
+	mc mirror --remove $$out/ garage/comrak.ee/

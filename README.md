@@ -17,7 +17,7 @@ Specify it as a requirement in `Cargo.toml`:
 
 ```toml
 [dependencies]
-comrak = "0.56"
+comrak = "1.3"
 ```
 
 Comrak's library supports Rust <span class="msrv">1.89</span>+.
@@ -67,6 +67,21 @@ Options:
   -i, --inplace
           Reformat CommonMark files in-place
 
+  -t, --to <FORMAT>
+          Specify output format
+          
+          [default: html]
+          [possible values: html, xml, commonmark]
+
+  -o, --output <FILE>
+          Write output to FILE instead of stdout
+
+      --syntax-highlighting <THEME>
+          Syntax highlighting for fenced code blocks; 'css' for CSS classes (default), a theme name
+          for inline styles, or 'none' to disable
+          
+          [default: css]
+
       --hardbreaks
           Treat newlines as hard line breaks
 
@@ -77,7 +92,7 @@ Options:
           Use GitHub-style "<pre lang>" for code blocks
 
       --full-info-string
-          Include words following the code block info string in a data-meta attribute
+          Put the rest of the code block info string, after the first word, in a data-meta attribute
 
       --gfm
           Enable GitHub-flavored markdown extensions: strikethrough, table, autolink, and tasklist.
@@ -88,7 +103,10 @@ Options:
           breaks CommonMark compatibility
 
       --relaxed-tasklist-character
-          Permit any character inside a tasklist item, not just " ", "x" or "X"
+          Permit any character inside a tasklist item, not just " ", "x", or "X"
+
+      --tasklist-in-table
+          Allow task list items in table cells
 
       --relaxed-autolinks
           Relax autolink parsing: allows links to be recognised when in brackets, permits all URL
@@ -118,21 +136,13 @@ Options:
           Multiple extensions can be delimited with ",", e.g. '--extension strikethrough,table', or
           you can pass --extension/-e multiple times
           
-          [possible values: strikethrough, table, autolink, tasklist, superscript, footnotes,
-          inline-footnotes, description-lists, multiline-block-quotes, math-dollars, math-latex,
-          math-code, wikilinks-title-after-pipe, wikilinks-title-before-pipe, underline, subscript,
-          spoiler, greentext, alerts, cjk-friendly-emphasis, subtext, highlight, insert,
+          [possible values: strikethrough, table, grid-table, autolink, tasklist, superscript,
+          footnotes, inline-footnotes, description-lists, multiline-block-quotes, math-dollars,
+          math-dollars-block, math-latex, math-code, wikilinks-title-after-pipe,
+          wikilinks-title-before-pipe, underline, subscript, spoiler, greentext, ofm-comments,
+          ofm-block-ids, alerts, ofm-callouts, cjk-friendly-emphasis, subtext, highlight, insert,
           phoenix-heex, block-directive, header-attributes, fenced-code-attributes,
           inline-code-attributes, link-attributes]
-
-  -t, --to <FORMAT>
-          Specify output format
-          
-          [default: html]
-          [possible values: html, xml, commonmark]
-
-  -o, --output <FILE>
-          Write output to FILE instead of stdout
 
       --width <WIDTH>
           Specify wrap width for output CommonMark, or '0' to disable wrapping
@@ -149,12 +159,6 @@ Options:
           Detect frontmatter that starts and ends with the given string, and do not include it in
           the resulting document
 
-      --syntax-highlighting <THEME>
-          Syntax highlighting for fenced code blocks; 'css' for CSS classes (default), a theme name
-          for inline styles, or 'none' to disable
-          
-          [default: css]
-
       --list-style <LIST_STYLE>
           Specify bullet character for lists ("-", "+", "*") in CommonMark output
           
@@ -169,6 +173,9 @@ Options:
 
       --sourcepos
           Include source position attributes in HTML and XML output
+
+      --attributes
+          Render parsed attributes in HTML output (requires --unsafe)
 
       --ignore-setext
           Do not parse setext headers
@@ -185,6 +192,9 @@ Options:
 
       --compact
           Suppress pretty-printing newlines between block-level HTML elements
+
+      --grid-table-widths
+          Write <colgroup> in HTML output
 
   -h, --help
           Print help (see a summary with '-h')
@@ -268,36 +278,47 @@ use of a sanitisation library like [`ammonia`](https://github.com/notriddle/ammo
 ## Extensions
 
 Comrak supports four (!) of the five extensions to CommonMark defined in the
-[GitHub Flavored Markdown Spec](https://github.github.com/gfm/):
+[GitHub Flavored Markdown Spec](https://github.github.com/gfm/), and have
+written up our own specs for them in the spirit of CommonMark:
 
-- [Tables](https://github.github.com/gfm/#tables-extension-)
-- [Task list items](https://github.github.com/gfm/#task-list-items-extension-)
-- [Strikethrough](https://github.github.com/gfm/#strikethrough-extension-)
-- [Autolinks](https://github.github.com/gfm/#autolinks-extension-)
+- [Autolinks](https://comrak.ee/extensions/autolink.html) ([GFM](https://github.github.com/gfm/#autolinks-extension-))
+- [Strikethrough](https://comrak.ee/extensions/strikethrough.html) ([GFM](https://github.github.com/gfm/#strikethrough-extension-))
+- [Tables](https://comrak.ee/extensions/table.html) ([GFM](https://github.github.com/gfm/#tables-extension-))
+- [Task lists](https://comrak.ee/extensions/tasklist.html) ([GFM](https://github.github.com/gfm/#task-list-items-extension-))
 
-We [deprecated](https://github.com/kivikakk/comrak/pull/830) the
+We removed the
 [Disallowed Raw HTML](https://github.github.com/gfm/#disallowed-raw-html-extension-)
-(a.k.a. `tagfilter`) extension in Comrak 0.55.0, and
-[removed](https://github.com/kivikakk/comrak/pull/845) it in Comrak 0.56.0. It is poorly
-designed, specific to GitHub's CommonMark transition of 2017, and should not be used.
+(a.k.a. `tagfilter`) extension in Comrak 0.56.0  It is poorly designed, specific
+to GitHub's CommonMark transition of 2017, and should not be used.
 
-Comrak additionally supports its own extensions, which are yet to be specced out (PRs welcome!):
+Comrak additionally supports its own extensions, which are in the process of being specced out ([join the effort!](https://github.com/kivikakk/comrak/issues/924)):
 
-- Superscript
-- Header IDs
-- Footnotes
-- Inline footnotes
-- Description lists
-- Front matter
-- Multi-line blockquotes
-- Math
-- Emoji shortcodes
-- Wikilinks
-- Underline
-- Spoiler text
-- "Greentext"
 - Alerts
-- [CJK friendly emphasis](https://github.com/tats-u/markdown-cjk-friendly)
+- Attributes
+- Block directives
+- CJK friendly emphasis ([`tats-u/markdown-cjk-friendly`](https://github.com/tats-u/markdown-cjk-friendly))
+- Description lists
+- Emoji shortcodes
+- Footnotes
+- Front matter
+- Greentext
+- [Grid tables](https://comrak.ee/extensions/grid-table.html)
+- Header IDs
+- Highlight
+- Inline footnotes
+- Insert
+- Math
+- Multi-line blockquotes
+- Obsidian block IDs
+- Obsidian callouts
+- [Obsidian comments](https://comrak.ee/extensions/ofm-comments.html)
+- Phoenix HEEx
+- Spoiler text
+- Subscript
+- Subtext
+- Superscript
+- Underline
+- Wikilinks
 
 By default none are enabled; they are individually enabled with each parse by setting the appropriate values in the
 [`options::Extension` struct](https://docs.rs/comrak/latest/comrak/options/struct.Extension.html).
@@ -368,17 +389,20 @@ projects and resources to also consider:
 - [comrak-ext](https://github.com/Martin005/comrak-ext) — Python bindings; fork of `comrak` with additional APIs exposed, including the AST.
   Available on PyPI as [`comrak-ext`](https://pypi.org/project/comrak-ext).
 - [comrak-wasm](https://github.com/nberlette/comrak-wasm) — TypeScript bindings for this library, built with WebAssembly.
-  Available on JSR as [`@nick/comrak`](https://jsr.io/@nick/comrak).
+  Available on npm as [`comrak`](https://www.npmjs.com/package/comrak) and JSR as [`@nick/comrak`](https://jsr.io/@nick/comrak).
+- [@jeremy-code/comrak-wasm](https://github.com/jeremy-code/comrak-wasm) — JavaScript bindings for this library built with WebAssembly.
+  Available on npm as [`comrak-wasm`](https://www.npmjs.com/package/comrak-wasm).
 
 ### Users
 
 Comrak is used in a few Rust-y places, and more beyond:
 
 - [crates.io](https://crates.io), [docs.rs](https://docs.rs) and [lib.rs](https://lib.rs) use Comrak to render README Markdown faithfully.
-- [GitLab](https://gitlab.com) uses Comrak to render Markdown documents, issues, comments, and more.
+- [GitLab](https://gitlab.com) uses Comrak to render Markdown documents, work items, merge requests, notes, and more.
 - [Deno](https://deno.com) uses Comrak to render documentation in [`deno_doc`](https://github.com/denoland/deno_doc).
 - [Reddit](https://reddit.com)'s new-style site uses a Comrak fork[^reddit].
 - [Lockbook](https://lockbook.net/) is a Markdown-based secure notebook with native apps. It looks really neat!!
+- [Markview](https://github.com/szdytom/markview) is a *fast*, native Markdown reader with publication-quality typography. It's mostly Obsidian compatible.
 - [many](https://github.com/kivikakk/comrak/network/dependents) [more!](https://crates.io/crates/comrak/reverse_dependencies)
 
 I'd be really happy to add your site or app here, just open a PR or issue. :)
@@ -411,11 +435,55 @@ This will build and run benchmarks across all, and report the time taken by each
 
 <!-- Apart from this, CI is also setup for running benchmarks when a pull request is first opened. It will add a comment with the results on the pull request in a tabular format comparing the 5 versions. After that you can manually trigger this CI by commenting `/run-bench` on the PR, this will update the existing comment with new results. Note benchmarks won't be automatically run on each push. -->
 
+## Stability guarantees
+
+Regular [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html) applies to our Rust API. Beyond that, you can expect the following.
+
+Patch releases:
+
+- Output changes: incorrect output (*bugs*, like a missing symbol or something), incorrect sourcepos, anything that results in a crash, a hang, or a security issue (e.g. `dangerous_url` tightening). If there was any way we weren't compatible with the current CommonMark target (and it'd have to be a textual interpretation issue, as we're always passing the executable spec), that'd be a bug and also come in here.
+- MSRV bumps: never.
+- `#[doc(hidden)]` items: may change.
+- Option defaults: never.
+- Cargo features: never.
+- CLI bits and pieces (arguments, exit codes, config file format, stdin/stdout): never.
+
+Minor releases:
+
+- Output changes: new output from a new option or extension; upgrading to a new CommonMark version. Since we're [writing our own specs](https://github.com/kivikakk/comrak/issues/924), we don't intend to try to be compatible with any changes a future GFM spec may bring --- not that we anticipate any.  We remain executably compatible with it as it stands at 0.29-gfm.
+- Comrak spec changes where new examples are *added* may fall in patch or minor releases, depending on their nature.
+- Any option or extension currently without a complete write-up per [#924](https://github.com/kivikakk/comrak/issues/924) *is liable to change output* in the minor version it gets its spec!  It'll probably be in very edge-case-y ways you might never have run into, but be warned.
+- MSRV bumps: can happen, always at least 6 months old.
+- `#[doc(hidden)]` items: may change.
+- Option defaults: never.
+- Cargo features: adding a feature, or adding to an existing one.
+- CLI bits and pieces: flags might get added, additional selections might get added to existing flags (e.g. `--extension`, `--list-style`); nothing else.
+
+Major releases:
+
+- Output changes: literally anything else.
+- This includes Comrak spec changes where an existing example is *changed*.
+- MSRV bumps: can happen.
+- `#[doc(hidden)]` items: may change.
+- Option defaults: may change.
+- Cargo features: may change.
+- CLI bits and pieces: may change.
+- It's like Web 2.0 but for Comrak.
+
+API deprecations will be flagged in a minor release, to be removed in the next major.
+
+Note that each output format also has its own nuances:
+
+- Comrak's AST is kind of the ur-output format, and the above applies to it.  For a given set of options, you expect to see the same kinds of node types and where they nest.  It won't change in patch releases (unless clearly a bug), and may change in minor releases with new options/extensions, CommonMark upgrades, or added Comrak spec examples.
+- HTML has the CommonMark spec and Comrak's fixture-based docs.  If there's edge cases the docs don't cover, then I think they're bugs if they don't make sense in light of the documented intent, and fixing them (and documenting them!) isn't a breaking change.  Changing things like class names and `data-` attributes is breaking.
+- CommonMark is promised to re-parse to the same AST, but not necessarily beyond that.  A `Strong` node may be output as `__strong__` today and `**strong**` tomorrow under default options and I wouldn't call that breaking.  Your code block may come out with a different length fence, so long as it means the same thing.
+- XML will always have the same element and attribute names, but who knows, maybe I'll start interior-spacing all the tags `< like / > < this / >`. I won't, but I might be lying.
+
 ## Contributing
 
 Contributions are **highly encouraged**; if you'd like to assist, consider checking out the [`good first issue` label](https://github.com/kivikakk/comrak/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)! I'm happy to help provide direction and guidance throughout, even if (especially if!) you're new to Rust or open source.
 
-Where possible I practice [Optimistic Merging](http://hintjens.com/blog:106) as described by Peter Hintjens. Please keep the [code of conduct](CODE_OF_CONDUCT.md) in mind too.
+I practice [Optimistic Merging](http://hintjens.com/blog:106) as described by Peter Hintjens, where possible, and respecting our [stability guarantees](https://github.com/kivikakk/comrak#stability-guarantees). Please keep the [code of conduct](CODE_OF_CONDUCT.md) in mind too.
 
 Thank you to Comrak's many contributors for PRs and issues opened!
 
@@ -436,13 +504,13 @@ not use them to:
 - Write issue or pull request descriptions.
 - Write documentation.
 
-This list isn't exhaustive, and skirting the rules is not tolerated.
-
 If an LLM has played a part in your discovery of a bug, or performance or
 security issue, that's OK — I simply ask that you write the issue, fix, or pull
 request description yourself, by hand. If you do not personally understand what
 you have submitted, you are assisting neither Comrak's maintainers nor yourself
 with your submission.
+
+If you do so anyway — perhaps because you hadn't read the CONTRIBUTING file before opening your issue or pull request — Optimistic Merging does not apply, and I may or may not reply or accept your change, based on whether the change is appropriate, and whether I can detect the presence of a human at the other end.  Comrak is used by many and deserves to be robust; it is also a community effort.
 
 I make an exception for vulnerability reports. If you've found a legitimate
 security issue in Comrak, you may privately submit an LLM-written report. If,
@@ -453,7 +521,7 @@ fact ever change.
 
 ## Contributors
 
-[![Small chart showing Comrak contributors.](https://opencollective.com/comrak/contributors.svg?width=890&button=false)](https://github.com/kivikakk/comrak/graphs/contributors)
+[![Small chart showing Comrak contributors.](https://opencollective.com/comrak/contributors.svg?width=890&amp;button=false)](https://github.com/kivikakk/comrak/graphs/contributors)
 
 ## Contact
 

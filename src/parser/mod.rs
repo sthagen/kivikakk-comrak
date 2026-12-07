@@ -1,6 +1,12 @@
 #[cfg(feature = "attributes")]
 mod attributes;
 mod autolink;
+pub(crate) mod block_ids;
+mod callouts;
+#[cfg(feature = "grid_table")]
+mod fragments;
+#[cfg(feature = "grid_table")]
+mod grid_table;
 mod inlines;
 pub mod options;
 #[cfg(feature = "phoenix_heex")]
@@ -10,8 +16,10 @@ pub mod shortcodes;
 mod table;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::{Ordering, min};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::mem;
 use std::str;
@@ -24,28 +32,63 @@ use crate::entity;
 use crate::matchers::cr_or_lf_matcher;
 use crate::node_matches;
 use crate::nodes::{
-    self, AlertType, Ast, BlockLines, ListDelimType, ListType, Node, NodeAlert, NodeBlockDirective,
-    NodeCodeBlock, NodeDescriptionItem, NodeFootnoteDefinition, NodeHeading, NodeHtmlBlock,
-    NodeList, NodeMultilineBlockQuote, NodeTaskItem, NodeValue, Sourcepos,
+    self, AlertType, Ast, BlockLines, LineColumn, ListDelimType, ListType, Node, NodeAlert,
+    NodeBlockDirective, NodeCallout, NodeCodeBlock, NodeCommentBlock, NodeDescriptionItem,
+    NodeFootnoteDefinition, NodeHeading, NodeHtmlBlock, NodeLinkReferenceDefinition, NodeList,
+    NodeMathBlock, NodeMultilineBlockQuote, NodeTaskItem, NodeThematicBreak, NodeValue, Sourcepos,
 };
 use crate::parser::inlines::RefMap;
 pub use crate::parser::options::Options;
 use crate::scanners;
 use crate::strings::{self, Case, split_off_front_matter};
 
-const TAB_STOP: usize = 4;
-const CODE_INDENT: usize = 4;
+pub(crate) const TAB_STOP: usize = 4;
+pub(crate) const CODE_INDENT: usize = 4;
 
 // Very deeply nested lists can cause quadratic performance issues.
-// This constant is used in open_new_blocks() to limit the nesting
-// depth. It is unlikely that a non-contrived markdown document will
+// This limits the ancestor count for lists, footnote definitions,
+// description items, and fenced containers.
+// It is unlikely that a non-contrived markdown document will
 // be nested this deeply.
-const MAX_LIST_DEPTH: usize = 100;
+const MAX_NESTING_DEPTH: usize = 100;
+
+const MAX_REF_SIZE_FLOOR: usize = 100_000;
 
 /// Parse a Markdown document to an AST.
 ///
 /// See the documentation of the crate root for an example.
 pub fn parse_document<'a>(arena: &'a Arena<'a>, md: &str, options: &Options) -> Node<'a> {
+    parse_cancellable(arena, md, options, None).unwrap()
+}
+
+/// Like [`parse_document`], but returns [`ParseCancelled`] once `should_cancel`
+/// returns `true`. It's called every 256 steps, where a step is a line, an
+/// inline or a node.
+///
+/// ```rust
+/// # use std::time::{Duration, Instant};
+/// # use comrak::{Arena, Options, try_parse_document};
+/// let arena = Arena::new();
+/// let deadline = Instant::now() + Duration::from_secs(1);
+/// let past_deadline = || Instant::now() >= deadline;
+/// let root = try_parse_document(&arena, "Hello, *world*!", &Options::default(), &past_deadline);
+/// assert!(root.is_ok());
+/// ```
+pub fn try_parse_document<'a>(
+    arena: &'a Arena<'a>,
+    md: &str,
+    options: &Options,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Node<'a>, ParseCancelled> {
+    parse_cancellable(arena, md, options, Some(should_cancel))
+}
+
+fn parse_cancellable<'a>(
+    arena: &'a Arena<'a>,
+    md: &str,
+    options: &Options,
+    should_cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Node<'a>, ParseCancelled> {
     let root = arena.alloc(
         Ast {
             value: NodeValue::Document,
@@ -60,49 +103,209 @@ pub fn parse_document<'a>(arena: &'a Arena<'a>, md: &str, options: &Options) -> 
         .into(),
     );
     let delimiter_arena = typed_arena::Arena::new();
-    let document = Parser::new(arena, root, options, &delimiter_arena).parse(md);
-    if options.parse.sourcepos_chars {
-        convert_sourcepos_columns_to_chars(document, md);
+    Parser::new(arena, root, options, should_cancel, &delimiter_arena).parse(md)
+}
+
+/// Returned by [`try_parse_document`] when the parse is cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseCancelled;
+
+impl std::fmt::Display for ParseCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("parse cancelled")
     }
-    document
+}
+
+impl std::error::Error for ParseCancelled {}
+
+const CANCEL_CHECK_INTERVAL: u32 = 256;
+
+pub(crate) struct Cancellation<'o> {
+    callback: Option<&'o dyn Fn() -> bool>,
+    countdown: Cell<u32>,
+    cancelled: Cell<bool>,
+}
+
+impl<'o> Cancellation<'o> {
+    pub(crate) fn new(callback: Option<&'o dyn Fn() -> bool>) -> Self {
+        Cancellation {
+            callback,
+            countdown: Cell::new(0),
+            cancelled: Cell::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step(&self) -> bool {
+        if self.callback.is_none() {
+            return false;
+        }
+        let countdown = self.countdown.get();
+        if countdown > 0 {
+            self.countdown.set(countdown - 1);
+            return false;
+        }
+        self.ask()
+    }
+
+    #[inline(never)]
+    fn ask(&self) -> bool {
+        if !self.cancelled.get() {
+            let cancel = self.callback.is_some_and(|callback| callback());
+            self.cancelled.set(cancel);
+            if !cancel {
+                self.countdown.set(CANCEL_CHECK_INTERVAL - 1);
+            }
+        }
+        self.cancelled.get()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ParseCancelled> {
+        if self.cancelled.get() {
+            Err(ParseCancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn is_literal_block(value: &NodeValue) -> bool {
+    match value {
+        NodeValue::CodeBlock(..)
+        | NodeValue::HtmlBlock(..)
+        | NodeValue::MathBlock(..)
+        | NodeValue::MultilineComment(..) => true,
+        #[cfg(feature = "phoenix_heex")]
+        NodeValue::HeexBlock(..) => true,
+        _ => false,
+    }
+}
+
+fn ends_with_its_contents(value: &NodeValue) -> bool {
+    match value {
+        NodeValue::List(..)
+        | NodeValue::Item(..)
+        | NodeValue::DescriptionList
+        | NodeValue::DescriptionItem(..)
+        | NodeValue::DescriptionDetails
+        | NodeValue::FootnoteDefinition(..)
+        | NodeValue::MultilineBlockQuote(..)
+        | NodeValue::BlockDirective(..) => true,
+        NodeValue::Alert(alert) => alert.multiline,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_math_block_fence(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.starts_with(b"$$")
+        && bytes.get(2).is_none_or(|&b| b != b'$')
+        && bytes[2..]
+            .iter()
+            .all(|&b| strings::is_space_or_tab(b) || strings::is_line_end_byte(b))
 }
 
 /// Convert all byte-based column values in the AST's sourcepos to char-based.
-fn convert_sourcepos_columns_to_chars(document: Node<'_>, md: &str) {
-    let lines: Vec<&str> = md.lines().collect();
+fn convert_sourcepos_columns_to_chars(
+    document: Node<'_>,
+    md: &str,
+    cancellation: &Cancellation<'_>,
+) {
+    let lines = strings::lines_with_endings(md);
+    let mut columns = vec![None; lines.len()];
 
-    let convert = |lc: &mut nodes::LineColumn| {
+    let mut convert = |lc: &mut nodes::LineColumn| {
         if lc.column == 0 {
             return;
         }
-        if let Some(line) = lines.get(lc.line.wrapping_sub(1)) {
-            lc.column = byte_col_to_char_col(line, lc.column);
-        }
+        let Some(line) = lines.get(lc.line.wrapping_sub(1)) else {
+            return;
+        };
+        let columns = columns[lc.line - 1].get_or_insert_with(|| CharColumns::new(line));
+        lc.column = columns.char_col(lc.column);
     };
 
     for node in document.descendants() {
+        if cancellation.step() {
+            return;
+        }
         let mut ast = node.data_mut();
         convert(&mut ast.sourcepos.start);
         convert(&mut ast.sourcepos.end);
     }
 }
 
-/// Convert a 1-based byte column index to a 1-based char column index for the given line.
-fn byte_col_to_char_col(line: &str, byte_col: usize) -> usize {
-    // If the byte column points past the end of the line (e.g. position
-    // after the final byte, such as softbreak/newline positions),
-    // map it to the position after the last Unicode character.
-    if byte_col > line.len() {
-        return line.chars().count() + 1;
+#[derive(Clone)]
+enum CharColumns {
+    Ascii(usize),
+    Starts(Vec<usize>),
+}
+
+impl CharColumns {
+    fn new(line: &str) -> Self {
+        if line.is_ascii() {
+            return CharColumns::Ascii(line.len());
+        }
+        let mut starts = Vec::with_capacity(line.len() + 1);
+        let mut count = 0;
+        starts.push(count);
+        for &b in line.as_bytes() {
+            if !is_utf8_continuation(b) {
+                count += 1;
+            }
+            starts.push(count);
+        }
+        CharColumns::Starts(starts)
     }
 
-    // Count all chars whose start byte offset is <= byte_idx.
-    // Since `char_indices()` yields (byte_offset_of_char_start, char),
-    // `take_while` includes exactly the chars that start at or before `byte_idx`.
-    let byte_idx = byte_col - 1;
-    line.char_indices()
-        .take_while(|&(i, _)| i <= byte_idx)
-        .count()
+    fn char_col(&self, byte_col: usize) -> usize {
+        match self {
+            CharColumns::Ascii(len) => byte_col.min(len + 1),
+            CharColumns::Starts(starts) => match starts.get(byte_col) {
+                Some(&count) => count,
+                None => starts.last().unwrap() + 1,
+            },
+        }
+    }
+}
+
+fn is_utf8_continuation(b: u8) -> bool {
+    b & 0xc0 == 0x80
+}
+
+#[derive(Clone, Copy)]
+struct MarkerRun {
+    start: usize,
+    end: usize,
+    blank_after: bool,
+    alert: Option<(AlertType, usize)>,
+}
+
+fn alert_after_run(
+    line: &str,
+    mut pos: usize,
+    content_column: usize,
+) -> Option<(AlertType, usize)> {
+    let bytes = line.as_bytes();
+    let mut column = content_column;
+    loop {
+        match bytes.get(pos) {
+            Some(b' ') => column += 1,
+            Some(b'\t') => column += TAB_STOP - column % TAB_STOP,
+            _ => break,
+        }
+        pos += 1;
+    }
+    if column - content_column > CODE_INDENT {
+        return None;
+    }
+
+    let (alert_type, len) = scanners::alert_type(&line[pos..])?;
+    Some((alert_type, pos + len))
+}
+
+fn nesting_fits(container: Node<'_>) -> bool {
+    container.ancestors().nth(MAX_NESTING_DEPTH).is_none()
 }
 
 /// Return whether the byte at the given offset passes the callback.
@@ -120,31 +323,50 @@ pub struct Parser<'a: 'd, 'o, 'c, 'd> {
     delimiter_arena: &'d typed_arena::Arena<inlines::Delimiter<'a, 'd>>,
     options: &'o Options<'c>,
     refmap: RefMap,
+    link_ref_defs: Vec<LinkRefDefs<'a>>,
     inline_tables: inlines::ByteTables,
     footnote_defs: inlines::FootnoteDefs<'a>,
+    escaped_pipes: Vec<table::EscapedPipes<'a>>,
     root: Node<'a>,
     current: Node<'a>,
+    last_matched_container: Node<'a>,
     line_number: usize,
     offset: usize,
     column: usize,
     thematic_break_kill_pos: usize,
+    marker_run: Option<MarkerRun>,
+    autocompleted_cells: usize,
+    max_autocompleted_cells: usize,
     first_nonspace: usize,
     first_nonspace_column: usize,
     indent: usize,
     blank: bool,
     partially_consumed_tab: bool,
-    saw_list: bool,
     working_content: String,
+    crlf_lines: Vec<usize>,
     curline_len: usize,
     curline_end_col: usize,
     last_line_length: usize,
-    total_size: usize,
+    last_content_line_end: nodes::LineColumn,
+    pending_callout_titles: Vec<Node<'a>>,
     #[cfg(feature = "phoenix_heex")]
     heex_block_depth: usize,
+    #[cfg(feature = "phoenix_heex")]
+    heex_paragraph_scan: (*const (), usize, bool),
+    #[cfg(feature = "grid_table")]
+    grid_table: Option<grid_table::Pending<'a>>,
+    #[cfg(feature = "grid_table")]
+    grid_table_suppressed: bool,
+    #[cfg(feature = "grid_table")]
+    grid_table_depth: usize,
+    #[cfg(feature = "grid_table")]
+    cell_line_ends: Vec<grid_table::CellLineEnd>,
+    cancellation: Cancellation<'o>,
 }
 
 /// A reference link's resolved details.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ResolvedReference {
     /// The destination URL of the reference link.
     pub url: String,
@@ -153,8 +375,62 @@ pub struct ResolvedReference {
     pub title: String,
 }
 
+impl ResolvedReference {
+    /// Create a new `ResolvedReference` with the given URL and title.
+    pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
+        ResolvedReference {
+            url: url.into(),
+            title: title.into(),
+        }
+    }
+}
+
+struct LinkRefDefs<'a> {
+    anchor: LinkRefDefAnchor<'a>,
+    defs: Vec<Ast>,
+}
+
+#[derive(Clone, Copy)]
+enum LinkRefDefAnchor<'a> {
+    Before(Node<'a>),
+    After(Node<'a>),
+    FirstIn(Node<'a>),
+}
+
+#[derive(Default)]
+struct LineCursor {
+    line: usize,
+    start: usize,
+}
+
+impl LineCursor {
+    fn seek(
+        &mut self,
+        content: &[u8],
+        offsets: &[usize],
+        start_line: usize,
+        ix: usize,
+    ) -> LineColumn {
+        while let Some(newline) = content[self.start..ix].iter().position(|&b| b == b'\n') {
+            self.line += 1;
+            self.start += newline + 1;
+        }
+        LineColumn {
+            line: start_line + self.line,
+            column: offsets[self.line] + ix - self.start + 1,
+        }
+    }
+}
+
+struct ParsedLinkRefDef {
+    label: String,
+    normalized_label: String,
+    reference: ResolvedReference,
+}
+
 struct FootnoteDefinition<'a> {
     ix: Option<u32>,
+    walked: bool,
     node: Node<'a>,
     name: String,
     total_references: u32,
@@ -168,6 +444,7 @@ where
         arena: &'a Arena<'a>,
         root: Node<'a>,
         options: &'o Options<'c>,
+        should_cancel: Option<&'o dyn Fn() -> bool>,
         delimiter_arena: &'d typed_arena::Arena<inlines::Delimiter<'a, 'd>>,
     ) -> Self {
         Parser {
@@ -175,35 +452,54 @@ where
             delimiter_arena,
             options,
             refmap: RefMap::new(),
+            link_ref_defs: vec![],
             inline_tables: inlines::ByteTables::new(options),
             footnote_defs: inlines::FootnoteDefs::new(),
+            escaped_pipes: vec![],
             root,
             current: root,
+            last_matched_container: root,
             line_number: 0,
             offset: 0,
             column: 0,
             thematic_break_kill_pos: 0,
+            marker_run: None,
+            autocompleted_cells: 0,
+            max_autocompleted_cells: table::MAX_AUTOCOMPLETED_CELLS,
             first_nonspace: 0,
             first_nonspace_column: 0,
             indent: 0,
             blank: false,
             partially_consumed_tab: false,
-            saw_list: false,
             working_content: String::new(),
+            crlf_lines: Vec::new(),
             curline_len: 0,
             curline_end_col: 0,
             last_line_length: 0,
-            total_size: 0,
+            last_content_line_end: nodes::LineColumn::default(),
+            pending_callout_titles: Vec::new(),
             #[cfg(feature = "phoenix_heex")]
             heex_block_depth: 0,
+            #[cfg(feature = "phoenix_heex")]
+            heex_paragraph_scan: (std::ptr::null(), 0, false),
+            #[cfg(feature = "grid_table")]
+            grid_table: None,
+            #[cfg(feature = "grid_table")]
+            grid_table_suppressed: false,
+            #[cfg(feature = "grid_table")]
+            grid_table_depth: 0,
+            #[cfg(feature = "grid_table")]
+            cell_line_ends: vec![],
+            cancellation: Cancellation::new(should_cancel),
         }
     }
 
-    fn parse(mut self, mut s: &str) -> Node<'a> {
+    fn parse(mut self, md: &str) -> Result<Node<'a>, ParseCancelled> {
+        let mut s = md;
         if let Some(delimiter) = &self.options.extension.front_matter_delimiter
             && let Some((front_matter, rest)) = split_off_front_matter(s, delimiter)
         {
-            self.handle_front_matter(front_matter, delimiter);
+            self.handle_front_matter(front_matter);
             s = rest;
         }
 
@@ -211,42 +507,50 @@ where
         let sb = s.as_bytes();
 
         let end = s.len();
-        self.total_size = end;
+        self.refmap.max_ref_size = end.max(MAX_REF_SIZE_FLOOR);
+        self.max_autocompleted_cells = end.max(table::MAX_AUTOCOMPLETED_CELLS);
 
         let mut ix = 0;
         let matcher = cr_or_lf_matcher();
         let mut matches = matcher.iter(sb);
 
         while ix < end {
+            if self.cancellation.step() {
+                return Err(ParseCancelled);
+            }
+
             let mut eol = matches.next().unwrap_or(end);
             if eol < end {
                 if sb[eol] == b'\r' {
                     eol += 1;
                     if eol < end && sb[eol] == b'\n' {
                         eol += 1;
+                        self.crlf_lines.push(self.line_number + 1);
                     }
                 } else if sb[eol] == b'\n' {
                     eol += 1;
                 }
             }
 
-            self.process_line(&s[ix..eol]);
+            self.process_line(&s[ix..eol], 0);
 
             ix = eol;
             matches.advance_to(ix);
         }
 
-        self.finalize_document();
+        self.finalize_document()?;
         self.postprocess_text_nodes(self.root);
-        self.root
+        #[cfg(feature = "grid_table")]
+        self.place_cell_line_ends();
+        self.cancellation.check()?;
+        if self.options.parse.sourcepos_chars {
+            convert_sourcepos_columns_to_chars(self.root, md, &self.cancellation);
+            self.cancellation.check()?;
+        }
+        Ok(self.root)
     }
 
-    fn handle_front_matter(&mut self, front_matter: &str, delimiter: &str) {
-        let (lines, _) = strings::count_newlines(front_matter);
-
-        let stripped_front_matter = strings::remove_trailing_blank_lines_slice(front_matter);
-        let (stripped_lines, _) = strings::count_newlines(stripped_front_matter);
-
+    fn handle_front_matter(&mut self, front_matter: &str) {
         let node = self.add_child(
             self.root,
             NodeValue::FrontMatter(front_matter.to_string()),
@@ -254,17 +558,29 @@ where
         );
         self.finalize(node).unwrap();
 
+        let mut lines = strings::lines_with_endings(front_matter);
+        if lines
+            .last()
+            .is_some_and(|line| strings::newlines_of(line) == line.len())
+        {
+            lines.pop();
+        }
+        let closer = lines[lines.len() - 1];
         node.data_mut().sourcepos = Sourcepos {
             start: nodes::LineColumn { line: 1, column: 1 },
             end: nodes::LineColumn {
-                line: 1 + stripped_lines,
-                column: delimiter.len(),
+                line: lines.len(),
+                column: closer.len() - strings::newlines_of(closer),
             },
         };
-        self.line_number += lines;
+        let without_final_newline =
+            &front_matter[..front_matter.len() - strings::newlines_of(front_matter)];
+        let (newlines, last_line_length) = strings::count_newlines(without_final_newline);
+        self.line_number += newlines + 1;
+        self.last_line_length = last_line_length;
     }
 
-    fn process_line(&mut self, line: &str) {
+    fn process_line(&mut self, line: &str, column: usize) {
         let bytes = line.as_bytes();
 
         self.curline_len = line.len();
@@ -276,14 +592,7 @@ where
             self.curline_end_col -= 1;
         }
 
-        self.offset = 0;
-        self.column = 0;
-        self.first_nonspace = 0;
-        self.first_nonspace_column = 0;
-        self.indent = 0;
-        self.thematic_break_kill_pos = 0;
-        self.blank = false;
-        self.partially_consumed_tab = false;
+        self.start_line(column);
 
         if self.line_number == 0 && line.len() >= 3 && line.starts_with('\u{feff}') {
             self.offset += 3;
@@ -291,25 +600,55 @@ where
 
         self.line_number += 1;
 
-        if let Some((last_matched_container, all_matched)) = self.check_open_blocks(line) {
+        if let Some((last_matched_container, all_matched)) =
+            self.check_open_blocks_resolving(line, column)
+        {
+            self.last_matched_container = last_matched_container;
             let mut container = last_matched_container;
-            let current = self.current;
-            self.open_new_blocks(&mut container, line, all_matched);
+            let lazy_callout = self.lazy_callout_candidate(all_matched);
+            self.open_new_blocks(&mut container, line, all_matched, lazy_callout.is_some());
+            self.add_text_to_container(container, line, lazy_callout);
 
-            if current.same_node(self.current) {
-                self.add_text_to_container(container, last_matched_container, line);
-            }
+            self.finish_callout_titles();
         }
 
         self.last_line_length = self.curline_end_col;
+        if !self.blank {
+            self.last_content_line_end = (self.line_number, self.curline_end_col).into();
+        }
 
         self.curline_len = 0;
         self.curline_end_col = 0;
     }
 
+    fn start_line(&mut self, column: usize) {
+        self.offset = 0;
+        self.column = column;
+        self.first_nonspace = 0;
+        self.first_nonspace_column = 0;
+        self.indent = 0;
+        self.thematic_break_kill_pos = 0;
+        self.marker_run = None;
+        self.blank = false;
+        self.partially_consumed_tab = false;
+    }
+
     ///////////////////////
     // Check open blocks //
     ///////////////////////
+
+    fn check_open_blocks_resolving(
+        &mut self,
+        line: &str,
+        column: usize,
+    ) -> Option<(Node<'a>, bool)> {
+        let matched = self.check_open_blocks(line)?;
+        if self.reject_ended_grid_table(matched.0) {
+            self.start_line(column);
+            return self.check_open_blocks(line);
+        }
+        Some(matched)
+    }
 
     fn check_open_blocks(&mut self, line: &str) -> Option<(Node<'a>, bool)> {
         let (all_matched, mut container) = self.check_open_blocks_inner(self.root, line)?;
@@ -339,7 +678,7 @@ where
             self.find_first_nonspace(line);
 
             match ast.value {
-                NodeValue::BlockQuote => {
+                NodeValue::BlockQuote | NodeValue::Callout(_) => {
                     if !self.parse_block_quote_prefix(line) {
                         break;
                     }
@@ -358,6 +697,9 @@ where
                     if !self.parse_code_block_prefix(line, container, ast)? {
                         break;
                     }
+                }
+                NodeValue::MathBlock(..) => {
+                    self.parse_math_block_prefix(line, container, ast)?;
                 }
                 NodeValue::HtmlBlock(ref nhb) => {
                     if !self.parse_html_block_prefix(nhb.block_type) {
@@ -399,6 +741,12 @@ where
                 NodeValue::BlockDirective(..) => {
                     self.parse_block_directive_prefix(line, container, ast)?;
                 }
+                #[cfg(feature = "grid_table")]
+                NodeValue::GridTable(..) => {
+                    if !self.grid_table_continues(line) {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
@@ -437,7 +785,7 @@ where
         self.indent = self.first_nonspace_column - self.column;
         self.blank = bytes
             .get(self.first_nonspace)
-            .is_none_or(|&b| strings::is_line_end_char(b));
+            .is_none_or(|&b| strings::is_line_end_byte(b));
     }
 
     fn parse_block_quote_prefix(&mut self, line: &str) -> bool {
@@ -494,7 +842,11 @@ where
         if self.indent >= di.marker_offset + di.padding {
             self.advance_offset(line, di.marker_offset + di.padding, true);
             true
-        } else if self.blank && container.first_child().is_some() {
+        } else if self.blank
+            && container
+                .last_child()
+                .is_some_and(|details| details.first_child().is_some())
+        {
             let offset = self.first_nonspace - self.offset;
             self.advance_offset(line, offset, false);
             true
@@ -556,6 +908,36 @@ where
         Some(true)
     }
 
+    fn parse_math_block_prefix(
+        &mut self,
+        line: &str,
+        container: Node<'a>,
+        ast: &mut Ast,
+    ) -> Option<bool> {
+        let fence_offset = match ast.value {
+            NodeValue::MathBlock(ref nmb) => nmb.fence_offset,
+            _ => unreachable!(),
+        };
+
+        let bytes = line.as_bytes();
+        if self.indent <= 3 && is_math_block_fence(&line[self.first_nonspace..]) {
+            let NodeValue::MathBlock(ref mut nmb) = ast.value else {
+                unreachable!();
+            };
+            nmb.closed = true;
+            ast.sourcepos.end = (self.line_number, self.curline_end_col).into();
+            self.current = self.finalize_borrowed(container, ast).unwrap();
+            return None;
+        }
+
+        let mut i = fence_offset;
+        while i > 0 && byte_matches(bytes, self.offset, strings::is_space_or_tab) {
+            self.advance_offset(line, 1, true);
+            i -= 1;
+        }
+        Some(true)
+    }
+
     fn parse_html_block_prefix(&self, t: u8) -> bool {
         match t {
             1..=5 => true,
@@ -569,7 +951,7 @@ where
             self.advance_offset(line, 4, true);
             true
         } else {
-            line == "\n" || line == "\r\n"
+            self.blank
         }
     }
 
@@ -592,35 +974,18 @@ where
         };
 
         let bytes = line.as_bytes();
-        let matched = if self.indent <= 3 && bytes.get(self.first_nonspace) == Some(&b'>') {
-            scanners::close_multiline_block_quote_fence(&line[self.first_nonspace..]).unwrap_or(0)
-        } else {
-            0
+        let matched = match self.marker_run(line) {
+            Some(run) if self.indent <= 3 && run.blank_after => run.end - self.first_nonspace,
+            _ => 0,
         };
 
         if matched >= fence_length {
             self.advance_offset(line, matched, false);
 
-            // The last child, like an indented codeblock, could be left open.
-            // Make sure it's finalized.
-            if container.last_child_is_open() {
-                let mut child = container.last_child().unwrap();
-                // Descend to the deepest-last open child before finalizing it.
-                // Stop descending when encountering a `List` node because
-                // list structure must be finalized at the item level. This
-                // ensures nested open children (e.g. indented code blocks)
-                // are closed first while avoiding descending into lists.
-                while child.last_child_is_open() && !node_matches!(child, NodeValue::List(..)) {
-                    child = child.last_child().unwrap();
-                }
-                let child_ast = &mut child.data_mut();
-
-                self.finalize_borrowed(child, child_ast).unwrap();
-            }
-
-            self.fix_zero_end_columns(container);
+            self.close_blocks_down_to(container);
 
             self.current = self.finalize_borrowed(container, ast).unwrap();
+            ast.sourcepos.end = (self.line_number, self.curline_end_col).into();
             return None;
         }
 
@@ -653,26 +1018,10 @@ where
         if matched >= fence_length {
             self.advance_offset(line, matched, false);
 
-            // The last child, like an indented codeblock, could be left open.
-            // Make sure it's finalized.
-            if container.last_child_is_open() {
-                let mut child = container.last_child().unwrap();
-                // Descend to the deepest-last open child before finalizing it.
-                // Stop descending when encountering a `List` node because
-                // list structure must be finalized at the item level. This
-                // ensures nested open children (e.g. indented code blocks)
-                // are closed first while avoiding descending into lists.
-                while child.last_child_is_open() && !node_matches!(child, NodeValue::List(..)) {
-                    child = child.last_child().unwrap();
-                }
-                let child_ast = &mut child.data_mut();
-
-                self.finalize_borrowed(child, child_ast).unwrap();
-            }
-
-            self.fix_zero_end_columns(container);
+            self.close_blocks_down_to(container);
 
             self.current = self.finalize_borrowed(container, ast).unwrap();
+            ast.sourcepos.end = (self.line_number, self.curline_end_col).into();
             return None;
         }
 
@@ -684,91 +1033,46 @@ where
         Some(())
     }
 
-    fn deepest_last_end(node: Node<'a>) -> Option<nodes::LineColumn> {
-        let mut last = node.last_child()?;
-        let mut best: Option<nodes::LineColumn> = None;
-
-        loop {
-            let end = last.data().sourcepos.end;
-            if end.column != 0 {
-                let wider = match best {
-                    None => true,
-                    Some(b) => end.line > b.line || (end.line == b.line && end.column > b.column),
-                };
-                if wider {
-                    best = Some(end);
-                }
-            }
-            match last.last_child() {
-                Some(child) => last = child,
-                None => break,
-            }
-        }
-
-        best
-    }
-
-    // Walk the subtree rooted at each child of `container` in post-order
-    // and, where a node's end column is zero, attempt to adopt the widest
-    // non-zero end column along its deepest-last path; otherwise
-    // fall back to the node's start position.
-    // Returns a candidate end position for `container` if found.
-    fn fix_zero_end_columns(&mut self, container: Node<'a>) -> Option<nodes::LineColumn> {
-        // explicit stack for post-order traversal: (node, visited)
-        let mut stack: Vec<(Node<'a>, bool)> = Vec::new();
-
-        for ch in container.children() {
-            stack.push((ch, false));
-
-            while let Some((node, visited)) = stack.pop() {
-                if !visited {
-                    stack.push((node, true));
-                    for c in node.children() {
-                        stack.push((c, false));
-                    }
-                } else {
-                    let end_col = node.data().sourcepos.end.column;
-                    if end_col == 0 {
-                        if let Some(pos) = Self::deepest_last_end(node) {
-                            node.data_mut().sourcepos.end = pos;
-                        } else {
-                            let mut ast = node.data_mut();
-                            ast.sourcepos.end = ast.sourcepos.start;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Compute a candidate end position for the container by looking at
-        // its last child. Return it only if it has a non-zero column; the
-        // caller can fall back to the container's start position if desired.
-        //
-        // We originally looked at the deepest-last descendant, but there
-        // may be intermediate containers that are larger than it, which we
-        // should use instead. If looking just at the last child isn't
-        // enough in some circumstances, we should consider using the widest
-        // of the last descendants.
-        if let Some(last_desc) = container.last_child() {
-            let last_end = last_desc.data().sourcepos.end;
-            if last_end.column != 0 {
-                return Some(last_end);
-            }
-        }
-        None
-    }
-
     /////////////////////
     // Open new blocks //
     /////////////////////
 
-    fn open_new_blocks(&mut self, container: &mut Node<'a>, line: &str, all_matched: bool) {
-        let mut maybe_lazy = node_matches!(self.current, NodeValue::Paragraph);
-        let mut depth = 0;
+    fn lazy_callout_candidate(&self, all_matched: bool) -> Option<Node<'a>> {
+        if all_matched || self.blank {
+            return None;
+        }
+        if !node_matches!(self.current, NodeValue::Callout(_)) {
+            return None;
+        }
+        let callout = self.current;
+        if callout.data().sourcepos.start.line != self.line_number - 1 {
+            return None;
+        }
+        let no_body = callout
+            .children()
+            .all(|ch| node_matches!(ch, NodeValue::CalloutTitle));
+        if !no_body {
+            return None;
+        }
+        Some(callout)
+    }
+
+    fn open_new_blocks(
+        &mut self,
+        container: &mut Node<'a>,
+        line: &str,
+        all_matched: bool,
+        allow_lazy_callout: bool,
+    ) {
+        let mut maybe_lazy =
+            node_matches!(self.current, NodeValue::Paragraph) || allow_lazy_callout;
 
         while !node_matches!(
             container,
-            NodeValue::CodeBlock(..) | NodeValue::HtmlBlock(..)
+            NodeValue::CodeBlock(..)
+                | NodeValue::HtmlBlock(..)
+                | NodeValue::MathBlock(..)
+                | NodeValue::MultilineComment(..)
         ) && !{
             #[cfg(feature = "phoenix_heex")]
             {
@@ -778,29 +1082,44 @@ where
             {
                 false
             }
+        } && !{
+            #[cfg(feature = "grid_table")]
+            {
+                node_matches!(container, NodeValue::GridTable(..))
+            }
+            #[cfg(not(feature = "grid_table"))]
+            {
+                false
+            }
         } {
-            depth += 1;
+            if self.cancellation.step() {
+                break;
+            }
             self.find_first_nonspace(line);
             let indented = self.indent >= CODE_INDENT;
 
             if !((!indented
                 && (self.handle_block_directive(container, line)
+                    || self.handle_callout(container, line)
                     || self.handle_alert(container, line)
                     || self.handle_multiline_blockquote(container, line)
                     || self.handle_blockquote(container, line)
                     || self.handle_atx_heading(container, line)
                     || self.handle_atx_subtext(container, line)
+                    || self.handle_ofm_comment(container, line)
                     || self.handle_code_fence(container, line)
+                    || self.handle_math_block(container, line)
                     || self.handle_heex_directive_block(container, line)
                     || self.handle_heex_expression_block(container, line)
                     || self.handle_heex_block(container, line)
                     || self.handle_html_block(container, line)
                     || self.handle_setext_heading(container, line)
                     || self.handle_thematic_break(container, line, all_matched)
-                    || self.handle_footnote(container, line, depth)
+                    || self.handle_footnote(container, line)
                     || self.handle_description_list(container, line)))
-                || self.handle_list(container, line, indented, depth)
+                || self.handle_list(container, line, indented)
                 || self.handle_code_block(container, line, indented, maybe_lazy)
+                || self.handle_grid_table(container, line, indented, maybe_lazy)
                 || self.handle_table(container, line, indented))
             {
                 break;
@@ -818,19 +1137,21 @@ where
         let Some(matched) = self.detect_block_directive(line) else {
             return false;
         };
+        if !nesting_fits(container) {
+            return false;
+        }
 
         let first_nonspace = self.first_nonspace;
         let offset = self.offset;
 
         let info_start = first_nonspace + matched;
         let mut info_end = info_start;
-        while info_end < line.len() && !strings::is_line_end_char(line.as_bytes()[info_end]) {
+        while info_end < line.len() && !strings::is_line_end_byte(line.as_bytes()[info_end]) {
             info_end += 1;
         }
 
         let mut info = entity::unescape_html(&line[info_start..info_end]);
-        strings::trim_cow(&mut info);
-        let mut info = info.into_owned();
+        strings::trim(&mut info);
         strings::unescape(&mut info);
 
         let nbd = NodeBlockDirective {
@@ -859,35 +1180,84 @@ where
         }
     }
 
+    fn handle_callout(&mut self, container: &mut Node<'a>, line: &str) -> bool {
+        if !self.options.extension.ofm_callouts {
+            return false;
+        }
+
+        let quote_start = self.first_nonspace;
+        let bytes = line.as_bytes();
+        if bytes.get(quote_start) != Some(&b'>') {
+            return false;
+        }
+
+        let mut content_start = quote_start + 1;
+        if bytes.get(content_start) == Some(&b' ') {
+            content_start += 1;
+        }
+
+        let line_end = self.curline_end_col;
+        let header_input = &line[content_start..line_end];
+        let Some(header) = callouts::parse_callout_header(header_input) else {
+            return false;
+        };
+
+        let nc = NodeCallout {
+            callout_type: callouts::normalize_callout_type(header.raw_type),
+            metadata: header.metadata.map(str::to_owned),
+            fold: header.fold,
+        };
+
+        // Absolute title start in the original line.
+        let title_start = content_start + header.title_start;
+
+        self.advance_offset(line, title_start - self.offset, false);
+
+        let callout = self.add_child(container, NodeValue::Callout(Box::new(nc)), quote_start + 1);
+
+        if title_start < line_end {
+            let title = self.add_child(callout, NodeValue::CalloutTitle, title_start + 1);
+            self.pending_callout_titles.push(title);
+            *container = title;
+        } else {
+            *container = callout;
+        }
+
+        true
+    }
+
+    fn finish_callout_titles(&mut self) {
+        while let Some(title) = self.pending_callout_titles.last().copied() {
+            while !self.current.same_node(title) {
+                self.current = self.finalize(self.current).unwrap();
+            }
+            self.current = self.finalize(self.current).unwrap();
+            self.pending_callout_titles.pop();
+
+            // Remove empty title containers (no block children were produced).
+            if title.first_child().is_none() {
+                title.detach();
+            }
+        }
+    }
+
     fn handle_alert(&mut self, container: &mut Node<'a>, line: &str) -> bool {
-        let Some(alert_type) = self.detect_alert(line) else {
+        let Some((alert_type, fence_length, title_startpos)) = self.detect_alert(line) else {
             return false;
         };
 
         let alert_startpos = self.first_nonspace;
-        let mut title_startpos = self.first_nonspace;
-        let mut fence_length = 0;
-
-        let bytes = line.as_bytes();
-        // The checks made here co-operate with the alert_start scanner for soundness.
-        while bytes[title_startpos] != b']' {
-            if bytes[title_startpos] == b'>' {
-                fence_length += 1
-            }
-            title_startpos += 1;
-        }
-        title_startpos += 1;
 
         if fence_length == 2
-            || (fence_length >= 3 && !self.options.extension.multiline_block_quotes)
+            || (fence_length >= 3
+                && (!self.options.extension.multiline_block_quotes || !nesting_fits(container)))
         {
             return false;
         }
 
         // anything remaining on this line is considered an alert title
         let mut title = entity::unescape_html(&line[title_startpos..]);
-        strings::trim_cow(&mut title);
-        let mut title = title.into_owned();
+        strings::trim(&mut title);
         strings::unescape(&mut title);
 
         let na = NodeAlert {
@@ -910,19 +1280,23 @@ where
         true
     }
 
-    fn detect_alert(&self, line: &str) -> Option<AlertType> {
-        if self.options.extension.alerts && line.as_bytes().get(self.first_nonspace) == Some(&b'>')
-        {
-            scanners::alert_start(&line[self.first_nonspace..])
-        } else {
-            None
+    fn detect_alert(&mut self, line: &str) -> Option<(AlertType, usize, usize)> {
+        if !self.options.extension.alerts {
+            return None;
         }
+
+        let run = self.marker_run(line)?;
+        let (alert_type, title_startpos) = run.alert?;
+        Some((alert_type, run.end - self.first_nonspace, title_startpos))
     }
 
     fn handle_multiline_blockquote(&mut self, container: &mut Node<'a>, line: &str) -> bool {
         let Some(matched) = self.detect_multiline_blockquote(line) else {
             return false;
         };
+        if !nesting_fits(container) {
+            return false;
+        }
 
         let first_nonspace = self.first_nonspace;
         let offset = self.offset;
@@ -942,12 +1316,43 @@ where
         true
     }
 
-    fn detect_multiline_blockquote(&self, line: &str) -> Option<usize> {
-        if self.options.extension.multiline_block_quotes {
-            scanners::open_multiline_block_quote_fence(&line[self.first_nonspace..])
-        } else {
-            None
+    fn detect_multiline_blockquote(&mut self, line: &str) -> Option<usize> {
+        if !self.options.extension.multiline_block_quotes {
+            return None;
         }
+        let run = self.marker_run(line)?;
+        let fence_length = run.end - self.first_nonspace;
+        (fence_length >= 3 && run.blank_after).then_some(fence_length)
+    }
+
+    fn marker_run(&mut self, line: &str) -> Option<MarkerRun> {
+        let start = self.first_nonspace;
+        if let Some(run) = self.marker_run
+            && (run.start..run.end).contains(&start)
+        {
+            return Some(run);
+        }
+
+        let bytes = line.as_bytes();
+        let end = start + bytes[start..].iter().take_while(|&&b| b == b'>').count();
+        if end == start {
+            return None;
+        }
+        let run = MarkerRun {
+            start,
+            end,
+            blank_after: bytes[end..]
+                .iter()
+                .find(|&&b| !strings::is_space_or_tab(b))
+                .is_none_or(|&b| strings::is_line_end_byte(b)),
+            alert: if self.options.extension.alerts {
+                alert_after_run(line, end, self.first_nonspace_column + end - start)
+            } else {
+                None
+            },
+        };
+        self.marker_run = Some(run);
+        Some(run)
     }
 
     fn handle_blockquote(&mut self, container: &mut Node<'a>, line: &str) -> bool {
@@ -1035,6 +1440,27 @@ where
         }
     }
 
+    fn handle_ofm_comment(&mut self, container: &mut Node<'a>, line: &str) -> bool {
+        if !self.options.extension.ofm_comments
+            || !line[self.first_nonspace..].starts_with("%%")
+            || line[self.first_nonspace + 2..].contains('%')
+        {
+            return false;
+        }
+
+        let nbc = NodeCommentBlock {
+            literal: String::new(),
+            closed: false,
+        };
+        *container = self.add_child(
+            container,
+            NodeValue::MultilineComment(nbc),
+            self.first_nonspace + 1,
+        );
+        self.advance_offset(line, self.first_nonspace + 2 - self.offset, false);
+        true
+    }
+
     fn handle_code_fence(&mut self, container: &mut Node<'a>, line: &str) -> bool {
         let Some(matched) = self.detect_code_fence(line) else {
             return false;
@@ -1056,6 +1482,7 @@ where
             NodeValue::CodeBlock(Box::new(ncb)),
             self.first_nonspace + 1,
         );
+        container.data_mut().sourcepos.end = (self.line_number, self.curline_end_col).into();
         self.advance_offset(line, first_nonspace + matched - offset, false);
 
         true
@@ -1063,6 +1490,30 @@ where
 
     fn detect_code_fence(&self, line: &str) -> Option<usize> {
         scanners::open_code_fence(&line[self.first_nonspace..])
+    }
+
+    fn handle_math_block(&mut self, container: &mut Node<'a>, line: &str) -> bool {
+        if !(self.options.extension.math_dollars && self.options.extension.math_dollars_block)
+            || self.indent > 3
+            || !is_math_block_fence(&line[self.first_nonspace..])
+        {
+            return false;
+        }
+
+        let nmb = NodeMathBlock {
+            fence_offset: self.indent,
+            literal: String::new(),
+            closed: false,
+        };
+        *container = self.add_child(
+            container,
+            NodeValue::MathBlock(Box::new(nmb)),
+            self.first_nonspace + 1,
+        );
+        container.data_mut().sourcepos.end = (self.line_number, self.curline_end_col).into();
+        self.advance_offset(line, self.first_nonspace + 2 - self.offset, false);
+
+        true
     }
 
     fn handle_html_block(&mut self, container: &mut Node<'a>, line: &str) -> bool {
@@ -1167,7 +1618,7 @@ where
 
         let bytes = &line.as_bytes()[self.first_nonspace..];
         let mut end = bytes.len();
-        while end > 0 && strings::is_line_end_char(bytes[end - 1]) {
+        while end > 0 && strings::is_line_end_byte(bytes[end - 1]) {
             end -= 1;
         }
 
@@ -1181,6 +1632,20 @@ where
             opening_name == tag_name && !self.is_heex_opening_self_closing_tag(line, tag_name)
         } else {
             false
+        }
+    }
+
+    #[cfg(feature = "phoenix_heex")]
+    fn heex_block_matches_end(&mut self, line: &str, node: &phoenix_heex::HeexNode) -> bool {
+        let rest = &line[self.first_nonspace..];
+        match node {
+            phoenix_heex::HeexNode::Tag(tag_name) => self.heex_tag_matches_end(line, tag_name),
+            phoenix_heex::HeexNode::Directive => scanners::phoenix_block_directive_end(rest),
+            phoenix_heex::HeexNode::Comment => scanners::phoenix_block_comment_end(rest),
+            phoenix_heex::HeexNode::MultilineComment => {
+                scanners::phoenix_block_multiline_comment_end(rest)
+            }
+            phoenix_heex::HeexNode::Expression => scanners::phoenix_block_expression_end(rest),
         }
     }
 
@@ -1263,7 +1728,7 @@ where
             let before = &line.as_bytes()[..self.first_nonspace];
             if before
                 .iter()
-                .any(|&b| !strings::is_space_or_tab(b) && !strings::is_line_end_char(b))
+                .any(|&b| !strings::is_space_or_tab(b) && !strings::is_line_end_byte(b))
             {
                 return false;
             }
@@ -1306,51 +1771,28 @@ where
     }
 
     #[cfg(feature = "phoenix_heex")]
-    fn has_unclosed_heex_directive(&self, node: Node<'a>) -> bool {
+    fn has_unclosed_heex_directive(&mut self, node: Node<'a>) -> bool {
         let data = node.data();
         let content = &data.lines.as_ref().unwrap().content;
+        let key = std::ptr::from_ref(node).cast();
 
-        if !content.as_bytes().contains(&b'<') {
-            return false;
+        let (scanned_node, scanned, mut unclosed) = self.heex_paragraph_scan;
+        let from = if scanned_node == key && scanned <= content.len() {
+            scanned
+        } else {
+            unclosed = false;
+            0
+        };
+
+        let added = &content[from..];
+        if let Some(open) = added.rfind("<%") {
+            unclosed = !added[open + 2..].contains("%>");
+        } else if unclosed {
+            unclosed = !added.contains("%>");
         }
 
-        let bytes = content.as_bytes();
-        let len = bytes.len();
-
-        let mut i = 0;
-        let mut in_directive = false;
-        let mut in_comment = false;
-
-        while i < len {
-            if i + 1 < len && bytes[i] == b'<' && bytes[i + 1] == b'%' {
-                in_directive = true;
-                if (i + 2 < len && bytes[i + 2] == b'#')
-                    || (i + 3 < len && bytes[i + 2] == b'!' && bytes[i + 3] == b'-')
-                {
-                    in_comment = true;
-                }
-                i += 2;
-            } else if in_directive && i + 1 < len && bytes[i] == b'%' && bytes[i + 1] == b'>' {
-                in_directive = false;
-                in_comment = false;
-                i += 2;
-            } else if in_directive
-                && in_comment
-                && i + 3 < len
-                && bytes[i] == b'-'
-                && bytes[i + 1] == b'-'
-                && bytes[i + 2] == b'%'
-                && bytes[i + 3] == b'>'
-            {
-                in_directive = false;
-                in_comment = false;
-                i += 4;
-            } else {
-                i += 1;
-            }
-        }
-
-        in_directive
+        self.heex_paragraph_scan = (key, content.len(), unclosed);
+        unclosed
     }
 
     #[cfg(feature = "phoenix_heex")]
@@ -1367,7 +1809,7 @@ where
             let before = &line.as_bytes()[..self.first_nonspace];
             if before
                 .iter()
-                .any(|&b| !strings::is_space_or_tab(b) && !strings::is_line_end_char(b))
+                .any(|&b| !strings::is_space_or_tab(b) && !strings::is_line_end_byte(b))
             {
                 return false;
             }
@@ -1391,7 +1833,7 @@ where
 
         let has_content = {
             let mut ast = container.data_mut();
-            self.resolve_reference_link_definitions(&mut ast.lines_mut().content)
+            self.resolve_reference_link_definitions(container, &mut ast)
         };
         if has_content {
             container.data_mut().value = NodeValue::Heading(NodeHeading {
@@ -1431,10 +1873,14 @@ where
             return false;
         };
 
-        *container = self.add_child(container, NodeValue::ThematicBreak, self.first_nonspace + 1);
+        *container = self.add_child(
+            container,
+            NodeValue::ThematicBreak(NodeThematicBreak::default()),
+            self.first_nonspace + 1,
+        );
 
         let adv = line.len() - strings::newlines_of(line) - self.offset;
-        container.data_mut().sourcepos.end = (self.line_number, adv).into();
+        container.data_mut().sourcepos.end = (self.line_number, self.curline_end_col).into();
         self.advance_offset(line, adv, false);
 
         true
@@ -1500,8 +1946,8 @@ where
         }
     }
 
-    fn handle_footnote(&mut self, container: &mut Node<'a>, line: &str, depth: usize) -> bool {
-        let Some(matched) = self.detect_footnote(line, depth) else {
+    fn handle_footnote(&mut self, container: &mut Node<'a>, line: &str) -> bool {
+        let Some(matched) = self.detect_footnote(container, line) else {
             return false;
         };
 
@@ -1521,39 +1967,41 @@ where
         true
     }
 
-    fn detect_footnote(&self, line: &str, depth: usize) -> Option<usize> {
-        if self.options.extension.footnotes && depth < MAX_LIST_DEPTH {
+    fn detect_footnote(&self, container: Node<'a>, line: &str) -> Option<usize> {
+        if self.options.extension.footnotes {
             scanners::footnote_definition(&line[self.first_nonspace..])
+                .filter(|_| nesting_fits(container))
         } else {
             None
         }
     }
 
     fn handle_description_list(&mut self, container: &mut Node<'a>, line: &str) -> bool {
-        let Some(matched) = self.detect_description_list(container, line) else {
+        let bytes = line.as_bytes();
+        if !self.options.extension.description_lists
+            || !matches!(bytes.get(self.first_nonspace), Some(b':' | b'~'))
+            || !bytes
+                .get(self.first_nonspace + 1)
+                .is_none_or(|&b| strings::is_space_or_tab(b) || strings::is_line_end_byte(b))
+            || !nesting_fits(container)
+        {
             return false;
-        };
+        }
 
-        let offset = self.first_nonspace + matched - self.offset;
+        let saved = (self.offset, self.column, self.partially_consumed_tab);
+        let offset = self.first_nonspace + 1 - self.offset;
         self.advance_offset(line, offset, false);
-        if byte_matches(line.as_bytes(), self.offset, strings::is_space_or_tab) {
-            self.advance_offset(line, 1, true);
+        let padding = self.marker_padding(line, 1);
+
+        if !self.parse_desc_list_details(container, padding) {
+            (self.offset, self.column, self.partially_consumed_tab) = saved;
+            return false;
         }
 
         true
     }
 
-    fn detect_description_list(&mut self, container: &mut Node<'a>, line: &str) -> Option<usize> {
-        if self.options.extension.description_lists
-            && let Some(matched) = scanners::description_item_start(&line[self.first_nonspace..])
-            && self.parse_desc_list_details(container, matched)
-        {
-            return Some(matched);
-        }
-        None
-    }
-
-    fn parse_desc_list_details(&mut self, container: &mut Node<'a>, matched: usize) -> bool {
+    fn parse_desc_list_details(&mut self, container: &mut Node<'a>, padding: usize) -> bool {
         let mut tight = false;
         let last_child = match container.last_child() {
             Some(lc) => lc,
@@ -1585,11 +2033,23 @@ where
             // is added to it. If not, create a new list.
 
             last_child.detach();
+            if tight {
+                last_child.data_mut().sourcepos.end =
+                    (self.line_number - 1, self.last_line_length).into();
+            }
             let last_child_sourcepos = last_child.data().sourcepos;
 
             let list = match container.last_child() {
                 Some(lc) if node_matches!(lc, NodeValue::DescriptionList) => {
                     reopen_ast_nodes(lc);
+                    self.reanchor_link_ref_defs(
+                        |anchor| match anchor {
+                            LinkRefDefAnchor::Before(node) => node.same_node(last_child),
+                            LinkRefDefAnchor::After(node) => node.same_node(lc),
+                            LinkRefDefAnchor::FirstIn(_) => false,
+                        },
+                        LinkRefDefAnchor::After(lc.last_child().unwrap()),
+                    );
                     lc
                 }
                 _ => {
@@ -1599,13 +2059,19 @@ where
                         self.first_nonspace + 1,
                     );
                     list.data_mut().sourcepos.start = last_child_sourcepos.start;
+                    self.reanchor_link_ref_defs(
+                        |anchor| {
+                            matches!(anchor, LinkRefDefAnchor::Before(node) if node.same_node(last_child))
+                        },
+                        LinkRefDefAnchor::Before(list),
+                    );
                     list
                 }
             };
 
             let metadata = NodeDescriptionItem {
                 marker_offset: self.indent,
-                padding: matched,
+                padding,
                 tight,
             };
 
@@ -1619,7 +2085,7 @@ where
             let details =
                 self.add_child(item, NodeValue::DescriptionDetails, self.first_nonspace + 1);
 
-            term.data_mut().sourcepos.start = last_child_sourcepos.start;
+            term.data_mut().sourcepos = last_child_sourcepos;
 
             term.append(last_child);
 
@@ -1635,7 +2101,7 @@ where
 
             let metadata = NodeDescriptionItem {
                 marker_offset: self.indent,
-                padding: matched,
+                padding,
                 tight,
             };
 
@@ -1656,19 +2122,33 @@ where
         }
     }
 
-    fn handle_list(
-        &mut self,
-        container: &mut Node<'a>,
-        line: &str,
-        indented: bool,
-        depth: usize,
-    ) -> bool {
-        let Some((matched, mut nl)) = self.detect_list(container, line, indented, depth) else {
+    fn handle_list(&mut self, container: &mut Node<'a>, line: &str, indented: bool) -> bool {
+        let Some((matched, mut nl)) = self.detect_list(container, line, indented) else {
             return false;
         };
 
         let offset = self.first_nonspace + matched - self.offset;
         self.advance_offset(line, offset, false);
+        nl.padding = self.marker_padding(line, matched);
+        nl.marker_offset = self.indent;
+
+        if match container.data().value {
+            NodeValue::List(ref mnl) => !lists_match(&nl, mnl),
+            _ => true,
+        } {
+            *container = self.add_child(
+                container,
+                NodeValue::List(nl.clone()),
+                self.first_nonspace + 1,
+            );
+        }
+
+        *container = self.add_child(container, NodeValue::Item(nl), self.first_nonspace + 1);
+
+        true
+    }
+
+    fn marker_padding(&mut self, line: &str, marker_width: usize) -> usize {
         let (save_partially_consumed_tab, save_offset, save_column) =
             (self.partially_consumed_tab, self.offset, self.column);
 
@@ -1680,31 +2160,17 @@ where
         }
 
         let i = self.column - save_column;
-        if !(1..5).contains(&i) || byte_matches(bytes, self.offset, strings::is_line_end_char) {
-            nl.padding = matched + 1;
+        if !(1..5).contains(&i) || byte_matches(bytes, self.offset, strings::is_line_end_byte) {
             self.offset = save_offset;
             self.column = save_column;
             self.partially_consumed_tab = save_partially_consumed_tab;
             if i > 0 {
                 self.advance_offset(line, 1, true);
             }
+            marker_width + 1
         } else {
-            nl.padding = matched + i;
+            marker_width + i
         }
-
-        nl.marker_offset = self.indent;
-
-        if match container.data().value {
-            NodeValue::List(ref mnl) => !lists_match(&nl, mnl),
-            _ => true,
-        } {
-            self.saw_list = true;
-            *container = self.add_child(container, NodeValue::List(nl), self.first_nonspace + 1);
-        }
-
-        *container = self.add_child(container, NodeValue::Item(nl), self.first_nonspace + 1);
-
-        true
     }
 
     fn detect_list(
@@ -1712,17 +2178,14 @@ where
         container: Node<'a>,
         line: &str,
         indented: bool,
-        depth: usize,
     ) -> Option<(usize, NodeList)> {
-        if (!indented || node_matches!(container, NodeValue::List(..)))
-            && self.indent < 4
-            && depth < MAX_LIST_DEPTH
-        {
+        if (!indented || node_matches!(container, NodeValue::List(..))) && self.indent < 4 {
             parse_list_marker(
                 line,
                 self.first_nonspace,
                 node_matches!(container, NodeValue::Paragraph),
             )
+            .filter(|_| nesting_fits(container))
         } else {
             None
         }
@@ -1760,6 +2223,22 @@ where
 
     fn detect_code_block(&self, indented: bool, maybe_lazy: bool) -> bool {
         indented && !maybe_lazy && !self.blank
+    }
+
+    #[cfg(not(feature = "grid_table"))]
+    fn reject_ended_grid_table(&mut self, _matched: Node<'a>) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "grid_table"))]
+    fn handle_grid_table(
+        &mut self,
+        _container: &mut Node<'a>,
+        _line: &str,
+        _indented: bool,
+        _maybe_lazy: bool,
+    ) -> bool {
+        false
     }
 
     fn handle_table(&mut self, container: &mut Node<'a>, line: &str, indented: bool) -> bool {
@@ -1838,12 +2317,14 @@ where
         start_column: usize,
     ) -> Node<'a> {
         while !parent.can_contain_type(&value) {
+            self.close_unmatched_blocks();
             parent = self.finalize(parent).unwrap();
         }
 
         assert!(start_column > 0);
 
         let mut child = Ast::new(value, (self.line_number, start_column).into());
+        child.sourcepos.end = (self.line_number, self.curline_end_col).into();
         if child.value.has_block_lines() {
             child.lines = Some(Box::default());
         }
@@ -1852,11 +2333,21 @@ where
         node
     }
 
+    fn close_unmatched_blocks(&mut self) {
+        self.close_blocks_down_to(self.last_matched_container);
+    }
+
+    fn close_blocks_down_to(&mut self, container: Node<'a>) {
+        while !self.current.same_node(container) {
+            self.current = self.finalize(self.current).unwrap();
+        }
+    }
+
     fn add_text_to_container(
         &mut self,
         mut container: Node<'a>,
-        last_matched_container: Node<'a>,
         line: &str,
+        lazy_callout: Option<Node<'a>>,
     ) {
         self.find_first_nonspace(line);
 
@@ -1866,21 +2357,29 @@ where
             last_child.data_mut().last_line_blank = true;
         }
 
-        container.data_mut().last_line_blank = self.blank
-            && match container.data().value {
-                NodeValue::BlockQuote
-                | NodeValue::Heading(..)
-                | NodeValue::ThematicBreak
-                | NodeValue::Subtext => false,
-                NodeValue::CodeBlock(ref ncb) => !ncb.fenced,
-                NodeValue::Item(..) => {
-                    container.first_child().is_some()
-                        || container.data().sourcepos.start.line != self.line_number
-                }
-                NodeValue::MultilineBlockQuote(..) => false,
-                NodeValue::Alert(..) => false,
-                _ => true,
-            };
+        let comment_blank = node_matches!(container, NodeValue::MultilineComment(..))
+            && container.data().sourcepos.start.line != self.line_number
+            && (self.blank || container.data().last_line_blank);
+        container.data_mut().last_line_blank = comment_blank
+            || self.blank
+                && match container.data().value {
+                    NodeValue::BlockQuote
+                    | NodeValue::Callout(_)
+                    | NodeValue::CalloutTitle
+                    | NodeValue::Heading(..)
+                    | NodeValue::ThematicBreak(..)
+                    | NodeValue::MultilineComment(..)
+                    | NodeValue::Subtext => false,
+                    NodeValue::CodeBlock(ref ncb) => !ncb.fenced,
+                    NodeValue::MathBlock(..) => false,
+                    NodeValue::Item(..) => {
+                        container.first_child().is_some()
+                            || container.data().sourcepos.start.line != self.line_number
+                    }
+                    NodeValue::MultilineBlockQuote(..) => false,
+                    NodeValue::Alert(..) => false,
+                    _ => true,
+                };
 
         let mut tmp = container;
         while let Some(parent) = tmp.parent() {
@@ -1888,30 +2387,44 @@ where
             tmp = parent;
         }
 
-        if !self.current.same_node(last_matched_container)
-            && container.same_node(last_matched_container)
+        if !self.current.same_node(self.last_matched_container)
+            && container.same_node(self.last_matched_container)
             && !self.blank
-            && (!self.options.extension.greentext
-                || !node_matches!(container, NodeValue::BlockQuote | NodeValue::Document))
-            && node_matches!(self.current, NodeValue::Paragraph)
+            && !self.options.extension.greentext
+            && (node_matches!(self.current, NodeValue::Paragraph)
+                || lazy_callout.is_some_and(|c| c.same_node(self.current)))
         {
-            self.add_line(self.current, line);
-        } else {
-            while !self.current.same_node(last_matched_container) {
-                self.current = self.finalize(self.current).unwrap();
+            self.advance_offset(line, self.first_nonspace - self.offset, false);
+            if let Some(callout) = lazy_callout.filter(|c| c.same_node(self.current)) {
+                let para = self.add_child(callout, NodeValue::Paragraph, self.first_nonspace + 1);
+                self.add_line(para, line);
+                self.current = para;
+            } else {
+                self.add_line(self.current, line);
             }
+        } else {
+            self.close_unmatched_blocks();
 
             let add_text_result = match container.data().value {
-                NodeValue::CodeBlock(..) => AddTextResult::LiteralText,
+                NodeValue::CodeBlock(..) | NodeValue::MathBlock(..) => AddTextResult::LiteralText,
                 NodeValue::HtmlBlock(ref nhb) => AddTextResult::HtmlBlock(nhb.block_type),
                 #[cfg(feature = "phoenix_heex")]
-                NodeValue::HeexBlock(ref nhb) => AddTextResult::HeexBlock(nhb.clone()),
+                NodeValue::HeexBlock(ref nhb) => {
+                    AddTextResult::HeexBlock(self.heex_block_matches_end(line, &nhb.node))
+                }
+                NodeValue::MultilineComment(..) => AddTextResult::CommentBlock,
+                #[cfg(feature = "grid_table")]
+                NodeValue::GridTable(..) => AddTextResult::GridTable,
                 _ => AddTextResult::Otherwise,
             };
 
             match add_text_result {
                 AddTextResult::LiteralText => {
                     self.add_line(container, line);
+                }
+                #[cfg(feature = "grid_table")]
+                AddTextResult::GridTable => {
+                    self.add_grid_table_line(line);
                 }
                 AddTextResult::HtmlBlock(block_type) => {
                     self.add_line(container, line);
@@ -1930,31 +2443,38 @@ where
                     }
                 }
                 #[cfg(feature = "phoenix_heex")]
-                AddTextResult::HeexBlock(nhb) => {
+                AddTextResult::HeexBlock(matches_end) => {
                     self.add_line(container, line);
-
-                    let matches_end = match nhb.node {
-                        phoenix_heex::HeexNode::Tag(ref tag_name) => {
-                            self.heex_tag_matches_end(line, tag_name)
-                        }
-                        phoenix_heex::HeexNode::Directive => {
-                            scanners::phoenix_block_directive_end(&line[self.first_nonspace..])
-                        }
-                        phoenix_heex::HeexNode::Comment => {
-                            scanners::phoenix_block_comment_end(&line[self.first_nonspace..])
-                        }
-                        phoenix_heex::HeexNode::MultilineComment => {
-                            scanners::phoenix_block_multiline_comment_end(
-                                &line[self.first_nonspace..],
-                            )
-                        }
-                        phoenix_heex::HeexNode::Expression => {
-                            scanners::phoenix_block_expression_end(&line[self.first_nonspace..])
-                        }
-                    };
 
                     if matches_end {
                         container = self.finalize(container).unwrap();
+                    }
+                }
+                AddTextResult::CommentBlock => {
+                    let end_marker = line[self.offset..].find("%%");
+                    if let Some(idx) = end_marker {
+                        let end_offset = idx + self.offset;
+                        self.add_line(container, &line[..end_offset]);
+                        self.advance_offset(line, end_offset + 2 - self.offset, false);
+                        {
+                            let mut ast = container.data_mut();
+                            if let NodeValue::MultilineComment(ref mut ncb) = ast.value {
+                                ncb.closed = true;
+                            }
+                            ast.sourcepos.end = (self.line_number, self.offset).into();
+                        }
+                        container = self.finalize(container).unwrap();
+                        self.current = container;
+                        self.find_first_nonspace(line);
+                        if self.blank {
+                            return;
+                        }
+                        self.last_matched_container = container;
+                        self.open_new_blocks(&mut container, line, true, false);
+                        self.add_text_to_container(container, line, None);
+                        return;
+                    } else {
+                        self.add_line(container, line);
                     }
                 }
                 _ => {
@@ -2000,6 +2520,8 @@ where
                         if have_line_text {
                             if !preserve_heex_whitespace {
                                 self.advance_offset(line, count, false);
+                            } else if self.partially_consumed_tab {
+                                self.advance_offset(line, 1, false);
                             }
                             self.add_line(container, line);
                         }
@@ -2024,7 +2546,7 @@ where
         let mut ast = node.data_mut();
         assert!(ast.open);
         // Keep the original end column before expanding tabs or trimming trailing blanks.
-        if !self.blank && matches!(ast.value, NodeValue::CodeBlock(ref ncb) if !ncb.fenced) {
+        if !self.blank && is_literal_block(&ast.value) {
             ast.sourcepos.end = (self.line_number, self.curline_end_col).into();
         }
         let lines = ast.lines_mut();
@@ -2045,20 +2567,31 @@ where
             // properly calculate inline sourcepos during inline processing.
             lines.offsets.push(self.offset);
 
-            lines.content.push_str(&line[self.offset..]);
+            let rest = &line[self.offset..];
+            match rest
+                .strip_suffix("\r\n")
+                .or_else(|| rest.strip_suffix('\r'))
+            {
+                Some(body) => {
+                    lines.content.push_str(body);
+                    lines.content.push('\n');
+                }
+                None => lines.content.push_str(rest),
+            }
         }
     }
 
-    fn finalize_document(&mut self) {
-        while !self.current.same_node(self.root) {
-            self.current = self.finalize(self.current).unwrap();
+    fn finalize_document(&mut self) -> Result<(), ParseCancelled> {
+        self.finalize_blocks()?;
+        self.insert_link_ref_defs();
+
+        if self.options.extension.footnotes {
+            self.define_footnote_labels();
+            self.cancellation.check()?;
         }
 
-        self.finalize(self.root);
-
-        self.refmap.max_ref_size = self.total_size.min(100000);
-
         self.process_inlines();
+        self.cancellation.check()?;
 
         if self.options.extension.footnotes {
             // Append auto-generated inline footnote definitions
@@ -2067,63 +2600,163 @@ where
             }
 
             self.process_footnotes();
+            self.cancellation.check()?;
         }
 
-        self.propagate_list_sourcepos(self.root);
+        for escaped_pipes in mem::take(&mut self.escaped_pipes) {
+            escaped_pipes.restore(self.arena);
+        }
+
+        Ok(())
     }
 
-    fn propagate_list_sourcepos(&mut self, root: Node<'a>) {
-        if !self.saw_list {
-            return;
+    fn finalize_blocks(&mut self) -> Result<(), ParseCancelled> {
+        while !self.current.same_node(self.root) {
+            if self.cancellation.step() {
+                return Err(ParseCancelled);
+            }
+            self.current = self.finalize(self.current).unwrap();
         }
-        for node in root.descendants() {
-            if !matches!(node.data().value, NodeValue::List(..)) {
-                continue;
-            }
-            let mut max_end = node.data().sourcepos.end;
-            for d in node.descendants() {
-                let de = d.data().sourcepos.end;
-                if de.column == 0 {
-                    continue;
-                }
-                if de.line > max_end.line || (de.line == max_end.line && de.column > max_end.column)
-                {
-                    max_end = de;
-                }
-            }
-            if max_end.column != 0 {
-                node.data_mut().sourcepos.end = max_end;
-            }
-        }
+
+        self.finalize(self.root);
+        self.cancellation.check()
     }
 
     fn finalize(&mut self, node: Node<'a>) -> Option<Node<'a>> {
         self.finalize_borrowed(node, &mut node.data_mut())
     }
 
-    fn resolve_reference_link_definitions(&mut self, content: &mut String) -> bool {
+    fn resolve_reference_link_definitions(&mut self, node: Node<'a>, ast: &mut Ast) -> bool {
+        let leave = self.options.parse.leave_link_reference_definitions;
+        let start_line = ast.sourcepos.start.line;
+        let lines = ast.lines_mut();
+        let content = &mut lines.content;
         let mut pos = 0;
-        let mut rrs = vec![];
+        let mut indent = 0;
+        let mut defs = vec![];
+        let mut cursor = LineCursor::default();
 
         let bytes = content.as_bytes();
         while pos < content.len() && bytes[pos] == b'[' {
-            if let Some((offset, rr)) = self.parse_reference_inline(&content[pos..]) {
+            if self.cancellation.step() {
+                break;
+            }
+            if let Some((offset, def)) = self.parse_reference_inline(&content[pos..]) {
+                if let Some(def) = def {
+                    if leave {
+                        let end = pos + offset - usize::from(bytes[pos + offset - 1] == b'\n') - 1;
+                        let sourcepos = Sourcepos {
+                            start: cursor.seek(bytes, &lines.offsets, start_line, pos),
+                            end: cursor.seek(bytes, &lines.offsets, start_line, end),
+                        };
+                        defs.push(Ast {
+                            open: false,
+                            ..Ast::new_with_sourcepos(
+                                NodeValue::LinkReferenceDefinition(Box::new(
+                                    NodeLinkReferenceDefinition::new(
+                                        &def.label,
+                                        def.reference.url.clone(),
+                                        def.reference.title.clone(),
+                                    ),
+                                )),
+                                sourcepos,
+                            )
+                        });
+                    }
+                    self.refmap.insert(def.normalized_label, def.reference);
+                }
                 pos += offset;
-                rrs.extend(rr);
+                indent = bytes[pos..]
+                    .iter()
+                    .take_while(|&&b| b == b' ' || b == b'\t')
+                    .count();
+                pos += indent;
             } else {
                 break;
             }
         }
 
-        for (lab, rr) in rrs {
-            self.refmap.map.entry(lab).or_insert(rr);
+        if pos == 0 {
+            return !strings::is_blank_to_line_end(content);
         }
 
-        if pos != 0 {
-            strings::remove_from_start(content, pos);
+        let (consumed_lines, _) = strings::count_newlines(&content[..pos]);
+        strings::remove_from_start(content, pos);
+        let has_content = !strings::is_blank_to_line_end(content);
+        lines.offsets.drain(..consumed_lines);
+        let column = lines
+            .offsets
+            .first_mut()
+            .map(|offset| {
+                *offset += indent;
+                *offset
+            })
+            .unwrap_or(self.first_nonspace);
+        ast.sourcepos.start = (start_line + consumed_lines, column + 1).into();
+
+        if !defs.is_empty() {
+            let anchor = if has_content {
+                LinkRefDefAnchor::Before(node)
+            } else if let Some(previous) = node.previous_sibling() {
+                LinkRefDefAnchor::After(previous)
+            } else {
+                LinkRefDefAnchor::FirstIn(node.parent().unwrap())
+            };
+            self.link_ref_defs.push(LinkRefDefs { anchor, defs });
         }
 
-        !strings::is_blank(content)
+        has_content
+    }
+
+    fn reanchor_link_ref_defs<F>(&mut self, moved: F, anchor: LinkRefDefAnchor<'a>)
+    where
+        F: Fn(&LinkRefDefAnchor<'a>) -> bool,
+    {
+        for group in self.link_ref_defs.iter_mut().rev() {
+            if !moved(&group.anchor) {
+                break;
+            }
+            group.anchor = anchor;
+        }
+    }
+
+    fn insert_link_ref_defs(&mut self) {
+        for LinkRefDefs { anchor, defs } in mem::take(&mut self.link_ref_defs).into_iter().rev() {
+            let end = defs.last().unwrap().sourcepos.end;
+            let mut defs = defs.into_iter().map(|ast| &*self.arena.alloc(ast.into()));
+            let parent = match anchor {
+                LinkRefDefAnchor::Before(node) => {
+                    for def in defs {
+                        node.insert_before(def);
+                    }
+                    node.parent().unwrap()
+                }
+                LinkRefDefAnchor::After(node) => {
+                    let mut cursor = node;
+                    for def in defs {
+                        cursor.insert_after(def);
+                        cursor = def;
+                    }
+                    node.parent().unwrap()
+                }
+                LinkRefDefAnchor::FirstIn(parent) => {
+                    let mut cursor = defs.next().unwrap();
+                    parent.prepend(cursor);
+                    for def in defs {
+                        cursor.insert_after(def);
+                        cursor = def;
+                    }
+                    parent
+                }
+            };
+            for ancestor in parent.ancestors() {
+                let mut ast = ancestor.data_mut();
+                if ast.sourcepos.end >= end {
+                    break;
+                }
+                ast.sourcepos.end = end;
+            }
+        }
     }
 
     fn finalize_borrowed(&mut self, node: Node<'a>, ast: &mut Ast) -> Option<Node<'a>> {
@@ -2133,38 +2766,37 @@ where
         let parent = node.parent();
         let last_content_end = ast.sourcepos.end;
 
-        if self.curline_len == 0 {
+        if matches!(
+            ast.value,
+            NodeValue::ThematicBreak(..)
+                | NodeValue::TableRow(..)
+                | NodeValue::Table(..)
+                | NodeValue::MultilineComment(..)
+        ) {
+            // sourcepos.end set by itself or managed below.
+        } else if ends_with_its_contents(&ast.value) {
+            ast.sourcepos.end = match node.last_child() {
+                Some(last_child) => last_child.data().sourcepos.end,
+                None => last_content_end.max(self.last_content_line_end),
+            };
+        } else if self.curline_len == 0 {
             ast.sourcepos.end = (self.line_number, self.last_line_length).into();
         } else if match ast.value {
             NodeValue::Document => true,
             NodeValue::CodeBlock(ref ncb) => ncb.fenced && ncb.closed,
-            NodeValue::MultilineBlockQuote(..) => true,
-            NodeValue::BlockDirective(..) => true,
+            NodeValue::MathBlock(ref nmb) => nmb.closed,
             _ => false,
-        } {
+        } || (!self.pending_callout_titles.is_empty()
+            && ast.sourcepos.start.line == self.line_number)
+        {
             ast.sourcepos.end = (self.line_number, self.curline_end_col).into();
-        } else if matches!(
-            ast.value,
-            NodeValue::ThematicBreak | NodeValue::TableRow(..) | NodeValue::Table(..)
-        ) {
-            // sourcepos.end set by itself or managed below.
         } else {
             ast.sourcepos.end = (self.line_number - 1, self.last_line_length).into();
         }
 
         match ast.value {
-            NodeValue::DescriptionList => {}
-            NodeValue::DescriptionItem(..)
-            | NodeValue::DescriptionTerm
-            | NodeValue::DescriptionDetails => {
-                self.fix_zero_end_columns(node);
-                if ast.sourcepos.end.column == 0 {
-                    ast.sourcepos.end = Self::deepest_last_end(node).unwrap_or(ast.sourcepos.start);
-                }
-            }
             NodeValue::Paragraph => {
-                let has_content =
-                    self.resolve_reference_link_definitions(&mut ast.lines_mut().content);
+                let has_content = self.resolve_reference_link_definitions(node, ast);
                 if has_content {
                     let content = &mut ast.lines_mut().content;
                     *content = self.take_content(content);
@@ -2178,45 +2810,45 @@ where
             NodeValue::CodeBlock(ref mut ncb) => {
                 let mut lines = ast.lines.take().unwrap();
                 let content = &mut lines.content;
-                if !ncb.fenced {
+                if !ncb.fenced || !ncb.closed {
                     ast.sourcepos.end = last_content_end;
+                }
+                if !ncb.fenced {
                     strings::remove_trailing_blank_lines(content);
                     content.push('\n');
                 } else {
                     let mut pos = 0;
                     while pos < content.len() {
-                        if strings::is_line_end_char(content.as_bytes()[pos]) {
+                        if strings::is_line_end_byte(content.as_bytes()[pos]) {
                             break;
                         }
                         pos += 1;
                     }
 
-                    let mut info = entity::unescape_html(&content[..pos]);
-                    strings::trim_cow(&mut info);
-                    let mut info = info.into_owned();
-                    strings::unescape(&mut info);
+                    #[cfg_attr(not(feature = "attributes"), allow(unused_mut))]
+                    let mut raw_info = content[..pos].to_string();
 
                     #[cfg(feature = "attributes")]
                     if self.options.extension.fenced_code_attributes
-                        && let Some(attrs) = attributes::parse_off(&mut info)
+                        && let Some(attrs) = attributes::parse_off(&mut raw_info)
                     {
                         ast.attrs = Some(Box::new(attrs));
                     }
+
+                    let mut info = entity::unescape_html(&raw_info);
+                    strings::trim(&mut info);
+                    strings::unescape(&mut info);
 
                     if info.is_empty() {
                         ncb.info = self
                             .options
                             .parse
-                            .default_info_string
-                            .as_ref()
-                            .map_or(info, |s| s.clone());
+                            .default_info()
+                            .map_or(info, str::to_string);
                     } else {
                         ncb.info = info;
                     }
 
-                    if content.as_bytes().get(pos) == Some(&b'\r') {
-                        pos += 1;
-                    }
                     if content.as_bytes().get(pos) == Some(&b'\n') {
                         pos += 1;
                     }
@@ -2225,36 +2857,35 @@ where
                 }
                 ncb.literal = self.take_content(content);
             }
+            NodeValue::MathBlock(ref mut nmb) => {
+                let mut lines = ast.lines.take().unwrap();
+                let content = &mut lines.content;
+                if !nmb.closed {
+                    ast.sourcepos.end = last_content_end;
+                }
+                let first_line_end = content.find('\n').map_or(content.len(), |pos| pos + 1);
+                strings::remove_from_start(content, first_line_end);
+                nmb.literal = self.take_content(content);
+            }
             NodeValue::HtmlBlock(ref mut nhb) => {
                 let mut lines = ast.lines.take().unwrap();
-                let trimmed = strings::remove_trailing_blank_lines_slice(&lines.content);
-                let (num_lines, last_line_len) = strings::count_newlines(trimmed);
-                let end_line = ast.sourcepos.start.line + num_lines;
-                let end_col = lines.offsets.get(num_lines).copied().unwrap_or(0) + last_line_len;
-                ast.sourcepos.end = (end_line, end_col).into();
+                ast.sourcepos.end = last_content_end;
 
                 nhb.literal = self.take_content(&mut lines.content);
             }
             #[cfg(feature = "phoenix_heex")]
             NodeValue::HeexBlock(ref mut nhb) => {
                 let mut lines = ast.lines.take().unwrap();
-                let trimmed = strings::remove_trailing_blank_lines_slice(&lines.content);
-                let (num_lines, last_line_len) = strings::count_newlines(trimmed);
-                let end_line = ast.sourcepos.start.line + num_lines;
-                let end_col = lines.offsets.get(num_lines).copied().unwrap_or(0) + last_line_len;
-                ast.sourcepos.end = (end_line, end_col).into();
+                ast.sourcepos.end = last_content_end;
 
                 nhb.literal = self.take_content(&mut lines.content);
             }
             NodeValue::List(ref mut nl) => {
-                if let Some(candidate_end) = self.fix_zero_end_columns(node) {
-                    ast.sourcepos.end = candidate_end;
-                }
                 nl.tight = self.determine_list_tight(node);
             }
-            NodeValue::FootnoteDefinition(_) => {
-                if let Some(candidate_end) = self.fix_zero_end_columns(node) {
-                    ast.sourcepos.end = candidate_end;
+            NodeValue::DescriptionItem(ref mut ndi) => {
+                if ndi.tight {
+                    ndi.tight = !Self::loosen_description_item(node);
                 }
             }
             NodeValue::Heading(_) => {
@@ -2270,6 +2901,15 @@ where
             NodeValue::Subtext => {
                 let content = &mut ast.lines_mut().content;
                 *content = self.take_content(content);
+            }
+            NodeValue::MultilineComment(ref mut ncb) => {
+                let mut lines = ast.lines.take().unwrap();
+                let content = &mut lines.content;
+                ncb.literal = self.take_content(content);
+            }
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTable(..) => {
+                self.finalize_grid_table(node, ast);
             }
             _ => (),
         }
@@ -2308,8 +2948,39 @@ where
         true
     }
 
+    fn loosen_description_item(item: Node<'a>) -> bool {
+        let starts_group =
+            |item: Node<'a>| node_matches!(item.first_child().unwrap(), NodeValue::DescriptionTerm);
+        let is_loose = |item: Node<'a>| matches!(item.data().value, NodeValue::DescriptionItem(ref ndi) if !ndi.tight);
+
+        let gap = item
+            .last_child()
+            .unwrap()
+            .children()
+            .any(|block| block.next_sibling().is_some() && block.ends_with_blank_line());
+
+        if !gap {
+            return !starts_group(item) && item.previous_sibling().is_some_and(is_loose);
+        }
+
+        let mut current = item;
+        while !starts_group(current)
+            && let Some(previous) = current.previous_sibling()
+            && !is_loose(previous)
+        {
+            if let NodeValue::DescriptionItem(ref mut ndi) = previous.data_mut().value {
+                ndi.tight = false;
+            }
+            current = previous;
+        }
+        true
+    }
+
     fn process_inlines(&mut self) {
         for node in self.root.descendants() {
+            if self.cancellation.step() {
+                return;
+            }
             if node.data().value.contains_inlines() {
                 self.parse_inlines(node);
             }
@@ -2327,9 +2998,28 @@ where
         let BlockLines {
             mut content,
             offsets,
+            escaped_pipes,
         } = *lines;
+        let may_label =
+            self.options.extension.ofm_block_ids && !block_ids::ends_with_whitespace(&content);
         strings::rtrim(&mut content);
 
+        let marker = if may_label {
+            block_ids::take_trailing_marker(&mut content)
+        } else {
+            None
+        }
+        .map(|m| {
+            let line = node.data().sourcepos.start.line + m.line;
+            let column = offsets.get(m.line).copied().unwrap_or(0) + m.column;
+            let sourcepos = Sourcepos {
+                start: (line, column).into(),
+                end: (line, column + m.name.len()).into(),
+            };
+            block_ids::marker_node(self.arena, &m.name, sourcepos)
+        });
+
+        let footnote_defs_before = self.footnote_defs.len();
         let mut subj = inlines::Subject::new(
             self.arena,
             self.options,
@@ -2337,133 +3027,161 @@ where
             line,
             &mut self.refmap,
             &self.inline_tables,
+            &self.crlf_lines,
             &mut self.footnote_defs,
             self.delimiter_arena,
+            &self.cancellation,
             0,
         );
 
-        while subj.parse_inline(node, line, &offsets) {}
+        while subj.parse_inline(node, line, &offsets) && !self.cancellation.step() {}
         subj.process_emphasis(0);
         subj.clear_brackets();
+
+        if let Some(marker) = marker {
+            node.append(marker);
+        }
+
+        if !escaped_pipes.is_empty() {
+            self.escaped_pipes.push(table::EscapedPipes {
+                block: node,
+                footnote_defs: self
+                    .footnote_defs
+                    .added_since(footnote_defs_before)
+                    .to_vec(),
+                positions: escaped_pipes,
+            });
+        }
+    }
+
+    fn define_footnote_labels(&mut self) {
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            if self.cancellation.step() {
+                return;
+            }
+            if let NodeValue::FootnoteDefinition(ref nfd) = node.data().value {
+                self.footnote_defs.define_label(&nfd.name);
+            }
+            stack.extend(node.reverse_children());
+        }
     }
 
     fn process_footnotes(&mut self) {
-        // TODO: combine find_footnote_definitions and find_footnote_references into one pass!
-        let mut fd_map = HashMap::new();
-        Self::find_footnote_definitions(self.root, &mut fd_map);
+        let leave = self.options.parse.leave_footnote_definitions;
 
-        let mut next_ix = 0;
-        self.find_footnote_references(&mut fd_map, &mut next_ix);
-
-        let mut fds = fd_map.into_values().collect::<Vec<_>>();
-        fds.sort_unstable_by(|a, b| a.ix.cmp(&b.ix));
-        for fd in fds {
-            if fd.ix.is_some() {
-                let NodeValue::FootnoteDefinition(ref mut nfd) = fd.node.data_mut().value else {
-                    unreachable!()
-                };
-                nfd.name = fd.name.to_string();
-                nfd.total_references = fd.total_references;
-                if !self.options.parse.leave_footnote_definitions {
-                    self.root.append(fd.node);
-                }
-            } else if !self.options.parse.leave_footnote_definitions {
-                fd.node.detach();
-            }
-        }
-    }
-
-    fn find_footnote_definitions(
-        root: Node<'a>,
-        map: &mut HashMap<String, FootnoteDefinition<'a>>,
-    ) {
-        let mut stack = vec![root];
+        let mut defs = HashMap::new();
+        let mut in_document_order = vec![];
+        let mut duplicates = vec![];
+        let mut stack = vec![self.root];
         while let Some(node) = stack.pop() {
-            match node.data().value {
-                NodeValue::FootnoteDefinition(ref nfd) => {
-                    map.insert(
-                        strings::normalize_label(&nfd.name, Case::Fold),
-                        FootnoteDefinition {
+            if self.cancellation.step() {
+                return;
+            }
+            if let NodeValue::FootnoteDefinition(ref nfd) = node.data().value {
+                match defs.entry(strings::normalize_label(&nfd.name, Case::Fold)) {
+                    Entry::Occupied(_) => duplicates.push(node),
+                    Entry::Vacant(entry) => {
+                        in_document_order.push(entry.key().clone());
+                        entry.insert(FootnoteDefinition {
                             ix: None,
+                            walked: false,
                             node,
                             name: strings::normalize_label(&nfd.name, Case::Preserve),
                             total_references: 0,
-                        },
-                    );
+                        });
+                    }
                 }
-                _ => {
-                    stack.extend(node.reverse_children());
+            }
+            stack.extend(node.reverse_children());
+        }
+
+        let mut order = vec![];
+        self.number_footnote_references(self.root, &mut defs, &mut order);
+        let mut next = 0;
+        let mut unwalked = 0;
+        loop {
+            while let Some(label) = order.get(next) {
+                let fd = defs.get_mut(label).unwrap();
+                fd.walked = true;
+                let node = fd.node;
+                next += 1;
+                self.number_footnote_references(node, &mut defs, &mut order);
+            }
+            if !leave {
+                break;
+            }
+            while unwalked < in_document_order.len() && defs[&in_document_order[unwalked]].walked {
+                unwalked += 1;
+            }
+            let Some(label) = in_document_order.get(unwalked) else {
+                break;
+            };
+            let fd = defs.get_mut(label).unwrap();
+            fd.walked = true;
+            let node = fd.node;
+            self.number_footnote_references(node, &mut defs, &mut order);
+        }
+
+        if self.cancellation.check().is_err() {
+            return;
+        }
+
+        for label in &order {
+            let fd = &defs[label];
+            let NodeValue::FootnoteDefinition(ref mut nfd) = fd.node.data_mut().value else {
+                unreachable!()
+            };
+            nfd.name = fd.name.clone();
+            nfd.total_references = fd.total_references;
+            if !leave {
+                self.root.append(fd.node);
+            }
+        }
+
+        if !leave {
+            for fd in defs.values() {
+                if fd.ix.is_none() {
+                    fd.node.detach();
                 }
+            }
+            for node in duplicates {
+                node.detach();
             }
         }
     }
 
-    fn find_footnote_references(
-        &mut self,
-        map: &mut HashMap<String, FootnoteDefinition>,
-        ixp: &mut u32,
+    fn number_footnote_references(
+        &self,
+        container: Node<'a>,
+        defs: &mut HashMap<String, FootnoteDefinition<'a>>,
+        order: &mut Vec<String>,
     ) {
-        let mut stack = vec![self.root];
+        let mut stack: Vec<_> = container.reverse_children().collect();
         while let Some(node) = stack.pop() {
-            let mut ast = node.data_mut();
-            let sp = ast.sourcepos;
-            match ast.value {
+            if self.cancellation.step() {
+                return;
+            }
+            match node.data_mut().value {
+                NodeValue::FootnoteDefinition(_) => {}
                 NodeValue::FootnoteReference(ref mut nfr) => {
-                    let normalized = strings::normalize_label(&nfr.name, Case::Fold);
-                    if let Some(ref mut footnote) = map.get_mut(&normalized) {
-                        let ix = match footnote.ix {
-                            Some(ix) => ix,
-                            None => {
-                                *ixp += 1;
-                                footnote.ix = Some(*ixp);
-                                *ixp
-                            }
-                        };
-                        footnote.total_references += 1;
-                        nfr.ref_num = footnote.total_references;
-                        nfr.ix = ix;
-                        nfr.name = strings::normalize_label(&footnote.name, Case::Preserve);
-                    } else {
-                        // Restore the nodes as they were-ish.  We restore each
-                        // Text node as it was found, preserving the sourcepos
-                        // spans.  This is important for accurate sourcepos
-                        // tracking; we assert when 'consuming' sourcepos
-                        // lengths in post-processing that either the span
-                        // length matches the byte count of the string (meaning
-                        // we can reliably subset them both), or that we're
-                        // consuming a whole span.  Trying to consume part of a
-                        // span without a matching length is undefined, and we
-                        // will crash; see Spx::consume.
-                        //
-                        // See HACK comment in
-                        // `inlines::Subject::handle_close_bracket` for the
-                        // producer of these values.
-                        assert!(!nfr.texts.is_empty());
-                        let mut lc = sp.start;
-                        let mut target = node;
-
-                        let mut texts = mem::take(&mut nfr.texts);
-                        texts.insert(0, ("[".into(), 1));
-                        texts.push(("]".into(), 1));
-
-                        for (text, span) in &mut texts {
-                            let inl = self.arena.alloc(
-                                Ast::new_with_sourcepos(
-                                    NodeValue::Text(mem::take(text).into()),
-                                    (lc, lc.column_add(*span as isize - 1)).into(),
-                                )
-                                .into(),
-                            );
-                            target.insert_after(inl);
-                            target = inl;
-                            lc = lc.column_add(*span as isize);
+                    let label = strings::normalize_label(&nfr.name, Case::Fold);
+                    let fd = defs.get_mut(&label).unwrap();
+                    let ix = match fd.ix {
+                        Some(ix) => ix,
+                        None => {
+                            order.push(label);
+                            let ix = u32::try_from(order.len()).unwrap();
+                            fd.ix = Some(ix);
+                            ix
                         }
-                        node.detach();
-                    }
+                    };
+                    fd.total_references += 1;
+                    nfr.ref_num = fd.total_references;
+                    nfr.ix = ix;
+                    nfr.name = fd.name.clone();
                 }
-                _ => {
-                    stack.extend(node.reverse_children());
-                }
+                _ => stack.extend(node.reverse_children()),
             }
         }
     }
@@ -2471,14 +3189,19 @@ where
     fn postprocess_text_nodes(&mut self, root: Node<'a>) {
         let mut stack = vec![(root, false)];
         let mut children = vec![];
-        let coalesce_escaped =
-            !(self.options.parse.escaped_char_spans || self.options.render.escaped_char_spans);
+        let coalesce_escaped = !self.options.keeps_escaped();
 
         while let Some((parent, in_bracket_context)) = stack.pop() {
+            if self.cancellation.step() {
+                return;
+            }
             let mut it = parent.first_child();
             let mut escaped_to_coalesce = vec![];
 
             while let Some(node) = it {
+                if self.cancellation.step() {
+                    return;
+                }
                 let mut child_in_bracket_context = in_bracket_context;
                 let mut emptied = false;
                 let ast = &mut node.data_mut();
@@ -2521,6 +3244,9 @@ where
 
             // Remove Escaped from the tree, coalescing with adjacent nodes.
             for node in escaped_to_coalesce {
+                if self.cancellation.step() {
+                    return;
+                }
                 let escaped_text = node.first_child().unwrap();
                 node.insert_before(escaped_text);
                 node.detach();
@@ -2583,6 +3309,9 @@ where
         }
 
         while let Some(ns) = node.next_sibling() {
+            if self.cancellation.step() {
+                return sourcepos;
+            }
             let mut ns_data = ns.data_mut();
             let sp = ns_data.sourcepos;
             let NodeValue::Text(ref mut adj) = ns_data.value else {
@@ -2594,7 +3323,7 @@ where
             if needs_spx {
                 spxv.push((sp, adj.len()));
             }
-            sourcepos.end.column = sp.end.column;
+            sourcepos.end = sp.end;
             ns.detach();
         }
 
@@ -2635,6 +3364,7 @@ where
                 self.options.parse.relaxed_autolinks,
                 sourcepos,
                 &mut spx,
+                &self.cancellation,
             );
         }
     }
@@ -2673,12 +3403,17 @@ where
             return;
         }
 
-        let symbol_sourcepos: Sourcepos = (
-            sourcepos.start.column_add(symbol_range.start as isize),
-            // `- 1`: symbol_range is end-exclusive, but sourcepos are inclusive.
-            sourcepos.start.column_add(symbol_range.end as isize - 1),
-        )
-            .into();
+        if text.as_bytes()[end - 1] == b']'
+            && node.next_sibling().is_some_and(|next| {
+                !node_matches!(next, NodeValue::SoftBreak | NodeValue::LineBreak)
+            })
+        {
+            return;
+        }
+
+        if !spx.literal_cursor().is_literal_at(0, end) {
+            return;
+        }
 
         let parent = node.parent().unwrap();
 
@@ -2697,6 +3432,7 @@ where
                 return;
             }
 
+            let symbol_sourcepos = spx.peek_sourcepos(sourcepos.start.line, symbol_range);
             strings::remove_from_start(text.to_mut(), end);
             parent.prepend(
                 self.arena.alloc(
@@ -2728,6 +3464,7 @@ where
             // These are sound only because the exact text that we've matched and
             // the count thereof (i.e. "end") will precisely map to characters in
             // the source document.
+            let symbol_sourcepos = spx.peek_sourcepos(sourcepos.start.line, symbol_range);
             strings::remove_from_start(text.to_mut(), end);
 
             let adjust = spx.consume(end) + 1;
@@ -2738,7 +3475,7 @@ where
             if sourcepos.end.column < adjust && node.next_sibling().is_none() {
                 parent.detach();
             } else {
-                sourcepos.start.column = adjust;
+                sourcepos.start.column = spx.next_column().unwrap_or(adjust);
                 parent.data_mut().sourcepos.start.column = adjust;
             }
 
@@ -2753,13 +3490,10 @@ where
         }
     }
 
-    fn parse_reference_inline(
-        &self,
-        content: &str,
-    ) -> Option<(usize, Option<(String, ResolvedReference)>)> {
+    fn parse_reference_inline(&self, content: &str) -> Option<(usize, Option<ParsedLinkRefDef>)> {
         let mut scanner = inlines::Scanner::new();
 
-        let mut lab: String = match scanner.link_label(content) {
+        let lab: String = match scanner.link_label(content) {
             Some(lab) if !lab.is_empty() => lab.to_string(),
             _ => return None,
         };
@@ -2808,18 +3542,21 @@ where
             }
         }
 
-        lab = strings::normalize_label(&lab, Case::Fold);
-        let mut rr = None;
-        if !lab.is_empty() && !self.refmap.map.contains_key(&lab) {
-            rr = Some((
-                lab,
-                ResolvedReference {
+        let normalized_label = strings::normalize_label(&lab, Case::Fold);
+        if normalized_label.is_empty() {
+            return Some((scanner.pos, None));
+        }
+        Some((
+            scanner.pos,
+            Some(ParsedLinkRefDef {
+                label: lab,
+                normalized_label,
+                reference: ResolvedReference {
                     url: strings::clean_url(&url).into(),
                     title: strings::clean_title(title).into(),
                 },
-            ));
-        }
-        Some((scanner.pos, rr))
+            }),
+        ))
     }
 }
 
@@ -2827,7 +3564,10 @@ enum AddTextResult {
     LiteralText,
     HtmlBlock(u8),
     #[cfg(feature = "phoenix_heex")]
-    HeexBlock(Box<phoenix_heex::NodeHeexBlock>),
+    HeexBlock(bool),
+    #[cfg(feature = "grid_table")]
+    GridTable,
+    CommentBlock,
     Otherwise,
 }
 
@@ -2862,7 +3602,7 @@ fn parse_list_marker(
                     return None;
                 }
             }
-            if strings::is_line_end_char(bytes[i]) {
+            if strings::is_line_end_byte(bytes[i]) {
                 return None;
             }
         }
@@ -2909,19 +3649,23 @@ fn parse_list_marker(
 
         pos += 1;
 
-        if pos == bytes.len() || !isspace(bytes[pos]) {
+        if !bytes.get(pos).is_none_or(|&b| isspace(b)) {
             return None;
         }
 
         if interrupts_paragraph {
             let mut i = pos;
+            if i == bytes.len() {
+                return None;
+            }
+
             while strings::is_space_or_tab(bytes[i]) {
                 i += 1;
                 if i == bytes.len() {
                     return None;
                 }
             }
-            if strings::is_line_end_char(bytes[i]) {
+            if strings::is_line_end_byte(bytes[i]) {
                 return None;
             }
         }
@@ -2970,6 +3714,37 @@ pub enum AutolinkType {
     Email,
 }
 
+pub(crate) struct LiteralCursor<'s> {
+    items: &'s [(Sourcepos, usize)],
+    pos: usize,
+}
+
+impl LiteralCursor<'_> {
+    pub(crate) fn is_literal_at(&mut self, start: usize, len: usize) -> bool {
+        while let [(_, x), rest @ ..] = self.items
+            && self.pos + x <= start
+        {
+            self.pos += x;
+            self.items = rest;
+        }
+
+        let end = start + len;
+        let mut pos = self.pos;
+        for &(sp, x) in self.items {
+            if pos >= end {
+                return true;
+            }
+            if sp.start.line != sp.end.line || sp.end.column - sp.start.column + 1 != x {
+                return false;
+            }
+            pos += x;
+        }
+        assert!(pos >= end);
+        true
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Spx {
     items: SmallVec<[(Sourcepos, usize); 4]>,
     front: usize,
@@ -3026,5 +3801,24 @@ impl Spx {
                 }
             }
         }
+    }
+
+    pub(crate) fn literal_cursor(&self) -> LiteralCursor<'_> {
+        LiteralCursor {
+            items: &self.items[self.front..],
+            pos: 0,
+        }
+    }
+
+    pub(crate) fn next_column(&self) -> Option<usize> {
+        self.items.get(self.front).map(|(sp, _)| sp.start.column)
+    }
+
+    fn peek_sourcepos(&self, line: usize, range: std::ops::Range<usize>) -> Sourcepos {
+        let mut spx = self.clone();
+        spx.consume(range.start);
+        let start = spx.next_column().unwrap();
+        let end = spx.consume(range.len());
+        (line, start, line, end).into()
     }
 }

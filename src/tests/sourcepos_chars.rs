@@ -338,7 +338,7 @@ fn sourcepos_chars_alerts() {
         "𐀀\n"
         ">>>\n",
         (document (1:1-3:3) [
-            (alert (1:1-2:4) [
+            (alert (1:1-3:3) [
                 (paragraph (2:1-2:4) [
                     (text (2:1-2:4) "𐀀")
                 ])
@@ -352,7 +352,7 @@ fn sourcepos_chars_alerts() {
         "𐀀\n"
         ">>>\n",
         (document (1:1-3:3) [
-            (alert (1:1-2:1) [
+            (alert (1:1-3:3) [
                 (paragraph (2:1-2:1) [
                     (text (2:1-2:1) "𐀀")
                 ])
@@ -718,7 +718,7 @@ fn sourcepos_chars_table() {
         ,
         (document (1:1-3:15) [
             (table (1:1-3:15) [
-                (table_row (1:1-1:15) [
+                (table_header (1:1-1:15) [
                     (table_cell (1:2-1:7) [
                         (text (1:3-1:6) "𐀀")
                     ])
@@ -746,7 +746,7 @@ fn sourcepos_chars_table() {
         ,
         (document (1:1-3:9) [
             (table (1:1-3:9) [
-                (table_row (1:1-1:9) [
+                (table_header (1:1-1:9) [
                     (table_cell (1:2-1:4) [
                         (text (1:3-1:3) "𐀀")
                     ])
@@ -868,6 +868,36 @@ fn sourcepos_chars_thematic_break() {
             (thematic_break (3:1-3:3))
             (paragraph (5:1-5:1) [
                 (text (5:1-5:1) "𐀁")
+            ])
+        ])
+    );
+}
+
+#[test]
+fn sourcepos_chars_lone_carriage_return() {
+    assert_ast_match!(
+        [parse.sourcepos_chars],
+        "x\ré\n",
+        (document (1:1-2:1) [
+            (paragraph (1:1-2:1) [
+                (text (1:1-1:1) "x")
+                (softbreak (1:2-1:2))
+                (text (2:1-2:1) "é")
+            ])
+        ])
+    );
+}
+
+#[test]
+fn sourcepos_chars_carriage_return_line_feed() {
+    assert_ast_match!(
+        [parse.sourcepos_chars],
+        "é\r\nb\n",
+        (document (1:1-2:1) [
+            (paragraph (1:1-2:1) [
+                (text (1:1-1:1) "é")
+                (softbreak (1:2-1:3))
+                (text (2:1-2:1) "b")
             ])
         ])
     );

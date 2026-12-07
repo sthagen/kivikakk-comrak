@@ -1,5 +1,5 @@
 :root {
-    color-scheme: dark;
+    color-scheme: light dark;
 
     --light-bg: #FFFFFF;
     --light-fg: #000000;
@@ -89,6 +89,12 @@ code {
     &::before, &::after { content: '`'; opacity: var(--md-opacity); }
 }
 
+pre code {
+    display: block;
+
+    &::before, &::after { content: none; }
+}
+
 ul {
     list-style-type: none;
     padding-left: 1rem;
@@ -108,12 +114,178 @@ section.footnotes li:target {
 @keyframes highlight {
     10%, 90% {
         background-color: light-dark(
-            oklch(from var(--light-bg) calc(l - 0.1) c h),
-            oklch(from var(--dark-bg) calc(l + 0.1) c h)
+            oklab(from var(--light-bg) calc(l - 0.1) a b),
+            oklab(from var(--dark-bg)  calc(l + 0.1) a b)
         );
     }
 
     100% {
         background-color: inherit;
+    }
+}
+
+.example {
+    --example-bg: light-dark(
+        oklab(from var(--light-bg) calc(l - 0.05) a b),
+        oklab(from var(--dark-bg)  calc(l + 0.05) a b)
+    );
+
+    margin: 1em 0;
+
+    pre {
+        margin: 0;
+        padding: 0.5em;
+        overflow-x: auto;
+        background-color: var(--example-bg);
+    }
+
+    pre code {
+        font-size: 0.8rem;
+    }
+}
+
+.example-panes {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0.5em;
+    margin-top: 0.5em;
+}
+
+.example-rendered {
+    padding: 0 0.75em;
+    overflow-x: auto;
+    border: 1px solid light-dark(
+        oklab(from var(--light-bg) calc(l - 0.15) a b),
+        oklab(from var(--dark-bg)  calc(l + 0.15) a b)
+    );
+    font-size: 0.9rem;
+}
+
+.example-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 1em;
+    background-color: var(--example-bg);
+
+    .example-number {
+        padding-left: 0.5em;
+        font-family: monospace;
+        font-size: 0.8rem;
+        color: inherit;
+        opacity: var(--md-opacity);
+    }
+
+    .example-invocation {
+        background-color: transparent;
+    }
+}
+
+.example-tabs {
+    display: flex;
+    margin-left: auto;
+    gap: 0.75em;
+    padding: 0 0.5em 0.5em;
+    font-family: monospace;
+    font-size: 0.8rem;
+
+    button {
+        padding: 0;
+        border: none;
+        background: none;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+        opacity: var(--md-opacity);
+
+        &[aria-pressed="true"] {
+            opacity: 1;
+            text-decoration: underline;
+        }
+    }
+}
+
+@media only screen and (max-width: 600px) {
+    .example-panes {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.docs-nav {
+    a {
+        white-space: normal;
+    }
+
+    a[aria-current] {
+        color: inherit;
+        font-weight: bold;
+    }
+
+    .docs-toc {
+        font-size: 0.9em;
+    }
+
+    > ul {
+        padding-left: 0;
+    }
+}
+
+body > .docs-nav > ul {
+    columns: 16em;
+
+    > li {
+        break-inside: avoid;
+    }
+}
+
+.docs-layout > .docs-nav {
+    display: none;
+}
+
+.docs-pager {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5em 1em;
+    margin: 2em 0 1em;
+
+    a {
+        white-space: normal;
+    }
+
+    a[rel="next"] {
+        margin-left: auto;
+    }
+}
+
+@media only screen and (min-width: 1200px) {
+    body:has(> .docs-layout) {
+        max-width: none;
+        margin-inline: 2em;
+    }
+
+    .docs-layout {
+        display: grid;
+        grid-template-columns: 17rem minmax(0, 1000px);
+        column-gap: 2em;
+    }
+
+    .docs-layout > .docs-nav {
+        display: block;
+        position: sticky;
+        top: 1.25rem;
+        align-self: start;
+        max-height: calc(100vh - 2.5rem);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        font-size: 1rem;
+
+        > ul {
+            margin-block: 0;
+        }
+    }
+
+    .docs-pager {
+        display: none;
     }
 }

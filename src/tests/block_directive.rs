@@ -49,6 +49,39 @@ fn block_directives() {
 }
 
 #[test]
+fn info_with_colons() {
+    html_opts!(
+        [extension.block_directive],
+        concat!(
+            ":::toggle Day 1: arrival at 10:30\n",
+            "Paragraph\n",
+            ":::\n"
+        ),
+        concat!(
+            "<div class=\"toggle Day 1: arrival at 10:30\">\n",
+            "<p>Paragraph</p>\n",
+            "</div>\n",
+        ),
+    );
+
+    html_opts!(
+        [extension.block_directive],
+        concat!(":::note[Day 1: arrival]\n", "Paragraph\n", ":::\n"),
+        concat!(
+            "<div class=\"note[Day 1: arrival]\">\n",
+            "<p>Paragraph</p>\n",
+            "</div>\n",
+        ),
+    );
+
+    html_opts!(
+        [extension.block_directive],
+        concat!("::: :x\n", "Paragraph\n", ":::\n"),
+        concat!("<div class=\":x\">\n", "<p>Paragraph</p>\n", "</div>\n"),
+    );
+}
+
+#[test]
 fn sourcepos() {
     assert_ast_match!(
         [extension.block_directive],
@@ -134,6 +167,178 @@ fn sourcepos_in_blockquote() {
                         (text (2:3-2:3) "a")
                     ])
                 ])
+            ])
+        ])
+    );
+}
+
+#[test]
+fn sourcepos_unclosed_in_list() {
+    assert_ast_match!(
+        [extension.block_directive],
+        "- :::foo\n"
+        "bar\n",
+        (document (1:1-2:3) [
+            (list (1:1-1:8) [
+                (item (1:1-1:8) [
+                    (block_directive (1:3-1:8))
+                ])
+            ])
+            (paragraph (2:1-2:3) [
+                (text (2:1-2:3) "bar")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.block_directive],
+        "- :::foo\n"
+        "  a\n"
+        "\n"
+        "bar\n",
+        (document (1:1-4:3) [
+            (list (1:1-2:3) [
+                (item (1:1-2:3) [
+                    (block_directive (1:3-2:3) [
+                        (paragraph (2:3-2:3) [
+                            (text (2:3-2:3) "a")
+                        ])
+                    ])
+                ])
+            ])
+            (paragraph (4:1-4:3) [
+                (text (4:1-4:3) "bar")
+            ])
+        ])
+    );
+}
+
+#[test]
+fn list_contents_finalized_on_close() {
+    html_opts!(
+        [extension.block_directive],
+        concat!(":::\n", "- ```rust\n", "  code\n", ":::\n"),
+        concat!(
+            "<div class=\"\">\n",
+            "<ul>\n",
+            "<li>\n",
+            "<pre><code class=\"language-rust\">code\n",
+            "</code></pre>\n",
+            "</li>\n",
+            "</ul>\n",
+            "</div>\n",
+        ),
+        no_roundtrip,
+    );
+
+    html_opts!(
+        [extension.block_directive],
+        concat!(":::\n", "- [a]: /u\n", ":::\n", "\n", "[a]\n"),
+        concat!(
+            "<div class=\"\">\n",
+            "<ul>\n",
+            "<li></li>\n",
+            "</ul>\n",
+            "</div>\n",
+            "<p><a href=\"/u\">a</a></p>\n",
+        ),
+        no_roundtrip,
+    );
+}
+
+#[test]
+fn sourcepos_list_contents_finalized_on_close() {
+    assert_ast_match!(
+        [extension.block_directive],
+        ":::\n"
+        "1. foo\n"
+        "2. bar\n"
+        ":::\n",
+        (document (1:1-4:3) [
+            (block_directive (1:1-4:3) [
+                (list (2:1-3:6) [
+                    (item (2:1-2:6) [
+                        (paragraph (2:4-2:6) [
+                            (text (2:4-2:6) "foo")
+                        ])
+                    ])
+                    (item (3:1-3:6) [
+                        (paragraph (3:4-3:6) [
+                            (text (3:4-3:6) "bar")
+                        ])
+                    ])
+                ])
+            ])
+        ])
+    );
+}
+
+#[test]
+fn sourcepos_table_cells_untouched_on_close() {
+    assert_ast_match!(
+        [extension.block_directive, extension.table],
+        ":::\n"
+        "| a |\n"
+        "| - |\n"
+        ":::\n",
+        (document (1:1-4:3) [
+            (block_directive (1:1-4:3) [
+                (table (2:1-3:5) [
+                    (table_header (2:1-2:5) [
+                        (table_cell (2:2-2:4) [
+                            (text (2:3-2:3) "a")
+                        ])
+                    ])
+                ])
+            ])
+        ])
+    );
+}
+
+#[test]
+fn sourcepos_unclosed_ends_with_its_contents() {
+    assert_ast_match!(
+        [extension.block_directive],
+        ":::\n"
+        "\n",
+        (document (1:1-2:0) [
+            (block_directive (1:1-1:3))
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.block_directive],
+        ":::warn\n"
+        "\n",
+        (document (1:1-2:0) [
+            (block_directive (1:1-1:7))
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.block_directive],
+        "> :::\n"
+        "> \n",
+        (document (1:1-2:2) [
+            (block_quote (1:1-2:2) [
+                (block_directive (1:3-1:5))
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.block_directive],
+        "* :::\n"
+        "\n"
+        "z\n",
+        (document (1:1-3:1) [
+            (list (1:1-1:5) [
+                (item (1:1-1:5) [
+                    (block_directive (1:3-1:5))
+                ])
+            ])
+            (paragraph (3:1-3:1) [
+                (text (3:1-3:1) "z")
             ])
         ])
     );

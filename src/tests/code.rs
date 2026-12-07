@@ -48,10 +48,6 @@ fn indented_codeblock_content_end_sourcepos() {
     ];
     for (input, literal, sourcepos, blank_prefix) in cases {
         for newline in ["\n", "\r\n", "\r"] {
-            let expected_literal = format!(
-                "{}\n",
-                literal.strip_suffix('\n').unwrap().replace('\n', newline)
-            );
             for blanks in [0, 1, 3] {
                 for suffix in ["", "next"] {
                     let input = format!(
@@ -69,7 +65,7 @@ fn indented_codeblock_content_end_sourcepos() {
                     let NodeValue::CodeBlock(code) = &data.value else {
                         unreachable!();
                     };
-                    assert_eq!(code.literal, expected_literal, "{input:?}");
+                    assert_eq!(code.literal, literal, "{input:?}");
                     assert_eq!(data.sourcepos, sourcepos, "{input:?}");
                 }
             }
@@ -235,6 +231,105 @@ fn fenced_codeblock_unclosed_sourcepos() {
 }
 
 #[test]
+fn fenced_codeblock_unclosed_trailing_blank_lines_sourcepos() {
+    assert_ast_match!(
+        [],
+        "```\ncode\n\n",
+        (document (1:1-3:0) [
+            (code_block (1:1-2:4) "code\n\n")
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "```\ncode\n  \n",
+        (document (1:1-3:2) [
+            (code_block (1:1-2:4) "code\n  \n")
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "> ```\n> code\n>\ntext\n",
+        (document (1:1-4:4) [
+            (block_quote (1:1-3:1) [
+                (code_block (1:3-2:6) "code\n\n")
+            ])
+            (paragraph (4:1-4:4) [
+                (text (4:1-4:4) "text")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "- ```\n  code\n\ntext\n",
+        (document (1:1-4:4) [
+            (list (1:1-2:6) [
+                (item (1:1-2:6) [
+                    (code_block (1:3-2:6) "code\n\n")
+                ])
+            ])
+            (paragraph (4:1-4:4) [
+                (text (4:1-4:4) "text")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "- ```\n  code\n  \ntext\n",
+        (document (1:1-4:4) [
+            (list (1:1-2:6) [
+                (item (1:1-2:6) [
+                    (code_block (1:3-2:6) "code\n\n")
+                ])
+            ])
+            (paragraph (4:1-4:4) [
+                (text (4:1-4:4) "text")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "- ```sh  \n\ntext\n",
+        (document (1:1-3:4) [
+            (list (1:1-1:9) [
+                (item (1:1-1:9) [
+                    (code_block (1:3-1:9) info:"sh" "\n")
+                ])
+            ])
+            (paragraph (3:1-3:4) [
+                (text (3:1-3:4) "text")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [],
+        "1. Install:\n"
+        "   ```sh\n"
+        "   pip install x\n"
+        "\n"
+        "```\n"
+        "\n"
+        "Next.\n",
+        (document (1:1-7:5) [
+            (list (1:1-3:16) [
+                (item (1:1-3:16) [
+                    (paragraph (1:4-1:11) [
+                        (text (1:4-1:11) "Install:")
+                    ])
+                    (code_block (2:4-3:16) info:"sh" "pip install x\n\n")
+                ])
+            ])
+            (code_block (5:1-7:5) "\nNext.\n")
+        ])
+    );
+}
+
+#[test]
 fn closed_list_between_fenced_codeblocks_sourcepos() {
     assert_ast_match!(
         [],
@@ -293,7 +388,7 @@ fn list_ending_in_table_sourcepos() {
             (list (1:1-3:12) [
                 (item (1:1-3:12) [
                     (table (1:3-3:12) [
-                        (table_row (1:3-1:11) [
+                        (table_header (1:3-1:11) [
                             (table_cell (1:4-1:6) [
                                 (text (1:5-1:5) "a")
                             ])
@@ -327,9 +422,9 @@ fn list_ending_in_unclosed_multiline_block_quote_sourcepos() {
         "foo\n"
         "bar\n",
         (document (1:1-3:3) [
-            (list (1:1-2:3) [
+            (list (1:1-1:5) [
                 (item (1:1-1:5) [
-                    (multiline_block_quote (1:3-2:3))
+                    (multiline_block_quote (1:3-1:5))
                 ])
             ])
             (paragraph (2:1-3:3) [

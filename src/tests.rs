@@ -1,5 +1,5 @@
 use pretty_assertions::assert_eq;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic;
 
 #[cfg(feature = "attributes")]
@@ -12,35 +12,50 @@ mod alerts;
 mod attributes;
 mod autolink;
 mod block_directive;
+mod callouts;
+mod cancel;
 mod cjk_friendly_emphasis;
 mod code;
 mod commonmark;
+mod commonmark_constructed;
 mod compact_html;
+mod constructors;
 mod core;
+mod default_info_string;
 mod description_lists;
 mod empty;
 mod escape;
 mod escaped_char_spans;
 mod footnotes;
 mod front_matter;
+mod full_info_string;
 mod fuzz;
 mod greentext;
+#[cfg(feature = "grid_table")]
+mod grid_table;
+mod hardbreaks;
 mod header_id_prefix;
 mod highlight;
 #[path = "tests/html.rs"]
 mod html_;
 mod inline_footnotes;
 mod insert;
+mod link_reference_definitions;
 mod math;
 mod multiline_block_quotes;
+mod ofm_block_ids;
+mod ofm_comments;
 #[path = "tests/options.rs"]
 mod options_;
 mod pathological;
 mod phoenix_heex;
 mod plugins;
 mod raw;
+mod reference_limit;
 mod regressions;
 mod rewriter;
+#[cfg(feature = "serde")]
+mod serde;
 mod shortcodes;
 #[path = "tests/sourcepos.rs"]
 mod sourcepos_;
@@ -439,6 +454,10 @@ impl AstMatchTree {
                         assert_eq!(text, &nm.literal, "Math literal should match");
                         asserted_text = true;
                     }
+                    NodeValue::MathBlock(ref nmb) => {
+                        assert_eq!(text, &nmb.literal, "MathBlock literal should match");
+                        asserted_text = true;
+                    }
                     NodeValue::CodeBlock(ref ncb) => {
                         assert_eq!(text, &ncb.literal, "CodeBlock literal should match");
                         asserted_text = true;
@@ -541,6 +560,7 @@ impl AstMatchTree {
                 || !matches!(
                     ast.value,
                     NodeValue::Math(_)
+                        | NodeValue::MathBlock(_)
                         | NodeValue::CodeBlock(_)
                         | NodeValue::Text(_)
                         | NodeValue::Link(_)

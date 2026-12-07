@@ -2257,3 +2257,271 @@ fn block_level_expression_with_string_concatenation() {
         concat!("{\n", "  \"a\"\n", "  <>\n", "  \"b\"\n", "}\n",),
     );
 }
+
+#[test]
+fn sourcepos_unclosed_directive_with_partially_consumed_tab() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "><%\n"
+        ">\tx\n",
+        (document (1:1-2:3) [
+            (block_quote (1:1-2:3) [
+                (paragraph (1:2-2:3) [
+                    (text (1:2-1:3) "<%")
+                    (softbreak (1:4-1:4))
+                    (text (2:3-2:3) "x")
+                ])
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "><%\n"
+        ">   x\n",
+        (document (1:1-2:5) [
+            (block_quote (1:1-2:5) [
+                (paragraph (1:2-2:5) [
+                    (text (1:2-1:3) "<%")
+                    (softbreak (1:4-1:4))
+                    (text (2:5-2:5) "x")
+                ])
+            ])
+        ])
+    );
+}
+
+#[test]
+fn table_header_after_unclosed_directive_sourcepos() {
+    assert_ast_match!(
+        [extension.phoenix_heex, extension.table],
+        "a<%\n"
+        " b|\n"
+        "-|\n",
+        (document (1:1-3:2) [
+            (paragraph (1:1-1:3) [
+                (text (1:1-1:3) "a<%")
+            ])
+            (table (2:2-3:2) [
+                (table_header (2:2-2:3) [
+                    (table_cell (2:2-2:2) [
+                        (text (2:2-2:2) "b")
+                    ])
+                ])
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.phoenix_heex, extension.table],
+        "a<%\n"
+        " | b |\n"
+        "| - |\n",
+        (document (1:1-3:5) [
+            (paragraph (1:1-1:3) [
+                (text (1:1-1:3) "a<%")
+            ])
+            (table (2:2-3:5) [
+                (table_header (2:2-2:6) [
+                    (table_cell (2:3-2:5) [
+                        (text (2:4-2:4) "b")
+                    ])
+                ])
+            ])
+        ])
+    );
+}
+
+#[test]
+fn paragraph_after_reference_with_unclosed_directive_sourcepos() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "[a<%]: /u\n"
+        " b\n",
+        (document (1:1-2:2) [
+            (paragraph (2:2-2:2) [
+                (text (2:2-2:2) "b")
+            ])
+        ])
+    );
+
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "[a<%]: /u\n"
+        " [b]: /v\n"
+        " c\n",
+        (document (1:1-3:2) [
+            (paragraph (3:2-3:2) [
+                (text (3:2-3:2) "c")
+            ])
+        ])
+    );
+}
+
+#[test]
+fn inline_expression_inside_unclosed_string_of_unclosed_expression() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a { \" { }\n",
+        (document (1:1-1:9) [
+            (paragraph (1:1-1:9) [
+                (text (1:1-1:6) "a { \" ")
+                (heex_inline (1:7-1:9) "{ }")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_tag_inside_unclosed_string_of_unclosed_tag() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <A \" <B >\n",
+        (document (1:1-1:11) [
+            (paragraph (1:1-1:11) [
+                (text (1:1-1:7) "a <A \" ")
+                (heex_inline (1:8-1:11) "<B >")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_directive_inside_unclosed_string_of_unclosed_directive() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <% \" <% %>\n",
+        (document (1:1-1:12) [
+            (paragraph (1:1-1:12) [
+                (text (1:1-1:7) "a <% \" ")
+                (heex_inline (1:8-1:12) "<% %>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_expression_string_ends_after_escaped_backslash() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a {\"\\\\\"}\n",
+        (document (1:1-1:8) [
+            (paragraph (1:1-1:8) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:8) "{\"\\\\\"}")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_expression_string_opens_at_escaped_quote() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a {\\\"} \"}\n",
+        (document (1:1-1:9) [
+            (paragraph (1:1-1:9) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:9) "{\\\"} \"}")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_tag_ignores_closers_in_strings_and_expressions() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <.b c={\">\"} d=\">\" />\n",
+        (document (1:1-1:22) [
+            (paragraph (1:1-1:22) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:22) "<.b c={\">\"} d=\">\" />")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_directive_ignores_closer_in_string() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%= \"%>\" %> %>\n",
+        (document (1:1-1:16) [
+            (paragraph (1:1-1:16) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:13) "<%= \"%>\" %>")
+                (text (1:14-1:16) " %>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_comment_skips_escaped_percent() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%# %%> %>\n",
+        (document (1:1-1:12) [
+            (paragraph (1:1-1:12) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:12) "<%# %%> %>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_multiline_comment_skips_triple_hyphen() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%!-- ---%> --%>\n",
+        (document (1:1-1:18) [
+            (paragraph (1:1-1:18) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:18) "<%!-- ---%> --%>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_multiline_comment_skips_hyphen_after_opener() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%!---%> --%>\n",
+        (document (1:1-1:15) [
+            (paragraph (1:1-1:15) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:15) "<%!---%> --%>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_short_bang_directive() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%! %>\n",
+        (document (1:1-1:8) [
+            (paragraph (1:1-1:8) [
+                (text (1:1-1:2) "a ")
+                (heex_inline (1:3-1:8) "<%! %>")
+            ])
+        ]),
+    );
+}
+
+#[test]
+fn inline_bang_directive_requires_comment_opener() {
+    assert_ast_match!(
+        [extension.phoenix_heex],
+        "a <%!x --%>\n",
+        (document (1:1-1:11) [
+            (paragraph (1:1-1:11) [
+                (text (1:1-1:11) "a <%!x --%>")
+            ])
+        ]),
+    );
+}

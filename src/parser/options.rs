@@ -11,21 +11,31 @@ use std::sync::Arc;
 use crate::adapters::{CodefenceRendererAdapter, HeadingAdapter, SyntaxHighlighterAdapter};
 use crate::parser::ResolvedReference;
 
+#[non_exhaustive]
 #[derive(Default, Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "bon", derive(Builder))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Umbrella options struct.
 pub struct Options<'c> {
     /// Enable CommonMark extensions.
+    #[cfg_attr(feature = "bon", builder(default))]
     pub extension: Extension<'c>,
 
     /// Configure parse-time options.
+    #[cfg_attr(feature = "bon", builder(default))]
     pub parse: Parse<'c>,
 
     /// Configure render-time options.
+    #[cfg_attr(feature = "bon", builder(default))]
     pub render: Render,
 }
 
+#[non_exhaustive]
 #[derive(Default, Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[cfg_attr(feature = "bon", derive(Builder))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Options to select extensions.
@@ -57,6 +67,30 @@ pub struct Extension<'c> {
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub table: bool,
+
+    /// Enables Pandoc-style [grid tables](https://pandoc.org/MANUAL.html#extension-grid_tables).
+    ///
+    /// ```rust
+    /// # use comrak::{markdown_to_html, Options};
+    /// let mut options = Options::default();
+    /// options.extension.grid_table = true;
+    /// assert_eq!(
+    ///     markdown_to_html(
+    ///         "+---+---+\n\
+    ///          | a | b |\n\
+    ///          +===+===+\n\
+    ///          | c     |\n\
+    ///          +---+---+\n",
+    ///         &options
+    ///     ),
+    ///     "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n\
+    ///      <tbody>\n<tr>\n<td colspan=\"2\">c</td>\n</tr>\n</tbody>\n</table>\n"
+    /// );
+    /// ```
+    #[cfg(feature = "grid_table")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "grid_table")))]
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub grid_table: bool,
 
     /// Enables the [autolink extension](https://github.github.com/gfm/#autolinks-extension-)
     /// from the GFM spec.
@@ -171,10 +205,8 @@ pub struct Extension<'c> {
 
     /// Enables the description lists extension.
     ///
-    /// Each term must be defined in one paragraph, followed by a blank line,
-    /// and then by the details.  Details begins with a colon.
-    ///
-    /// Not (yet) compatible with render.sourcepos.
+    /// Each term must be defined in one paragraph, and then by the details.
+    /// Details begins with a colon and follows list marker rules.
     ///
     /// ```markdown
     /// First term
@@ -194,15 +226,19 @@ pub struct Extension<'c> {
     /// options.extension.description_lists = true;
     /// assert_eq!(markdown_to_html("Term\n\n: Definition", &options),
     ///            "<dl>\n<dt>Term</dt>\n<dd>\n<p>Definition</p>\n</dd>\n</dl>\n");
+    /// assert_eq!(markdown_to_html("Term\n: Definition", &options),
+    ///            "<dl>\n<dt>Term</dt>\n<dd>Definition</dd>\n</dl>\n");
+    /// assert_eq!(markdown_to_html("Term\n:\n  Definition", &options),
+    ///            "<dl>\n<dt>Term</dt>\n<dd>Definition</dd>\n</dl>\n");
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub description_lists: bool,
 
-    /// Enables the front matter extension.
+    /// Enables the front matter extension, with the given delimiter.
     ///
-    /// Front matter, which begins with the delimiter string at the beginning of the file and ends
-    /// at the end of the next line that contains only the delimiter, is passed through unchanged
-    /// in markdown output and omitted from HTML output.
+    /// Front matter starts with a line of only the delimiter at the start of the document, and
+    /// ends with the next line of only the delimiter.  Either line may end in spaces or tabs.
+    /// HTML output does not include the front matter.
     ///
     /// ```markdown
     /// ---
@@ -281,6 +317,17 @@ pub struct Extension<'c> {
     #[cfg_attr(feature = "bon", builder(default))]
     pub alerts: bool,
 
+    /// Enables Obsidian style callouts.
+    ///
+    /// A callout starts with a block quote marker followed by `[!type]`
+    ///
+    /// ```markdown
+    /// > [!warning]
+    /// > Watch out
+    /// ```
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub ofm_callouts: bool,
+
     /// Enables math using dollar syntax.
     ///
     /// ```markdown
@@ -302,6 +349,33 @@ pub struct Extension<'c> {
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub math_dollars: bool,
+
+    /// Enables block-level parsing for multiline display math using dollar syntax.
+    ///
+    /// This option requires [`math_dollars`](Self::math_dollars) to also be enabled.
+    /// An opening line containing only `$$` starts a block, and another such line
+    /// closes it.  The contents are treated as literal math, including blank lines
+    /// and Markdown syntax.  An unmatched opening fence continues to the end of its
+    /// enclosing container or the document.
+    ///
+    /// ```markdown
+    /// $$
+    /// 1
+    /// =
+    /// 2
+    /// $$
+    /// ```
+    ///
+    /// ```rust
+    /// # use comrak::{markdown_to_html, Options};
+    /// let mut options = Options::default();
+    /// options.extension.math_dollars = true;
+    /// options.extension.math_dollars_block = true;
+    /// assert_eq!(markdown_to_html("$$\n1\n=\n2\n$$\n", &options),
+    ///            "<div data-math-style=\"display\">\n1\n=\n2\n</div>\n");
+    /// ```
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub math_dollars_block: bool,
 
     /// Enables math using LaTeX-style delimiters.
     ///
@@ -399,6 +473,24 @@ pub struct Extension<'c> {
     #[cfg_attr(feature = "bon", builder(default))]
     pub wikilinks_title_before_pipe: bool,
 
+    /// Ignore wikilink-style embeds.
+    ///
+    /// ```rust
+    /// # use comrak::{markdown_to_html, Options};
+    /// let mut options = Options::default();
+    /// options.extension.wikilinks_title_after_pipe = true;
+    /// let input = "![[url]]";
+    ///
+    /// assert_eq!(markdown_to_html(input, &options),
+    ///            "<p><a href=\"url\" data-wikilink=\"true\">url</a></p>\n");
+    ///
+    /// options.extension.wikilinks_ignore_embeds = true;
+    /// assert_eq!(markdown_to_html(input, &options),
+    ///            "<p>![[url]]</p>\n");
+    /// ```
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub wikilinks_ignore_embeds: bool,
+
     /// Enables underlines using double underscores
     ///
     /// ```md
@@ -483,6 +575,40 @@ pub struct Extension<'c> {
     #[cfg_attr(feature = "bon", builder(default))]
     pub greentext: bool,
 
+    /// Enables the Obsidian Flavored Markdown's comments extension.
+    /// This allows comments as `%%comment%%` to be used in the markdown.
+    ///
+    /// ```md
+    /// This is an %%inline%% comment.
+    ///
+    /// %%
+    /// This is a block comment.
+    ///
+    /// Block comments can span multiple lines.
+    /// %%
+    /// ```
+    ///
+    /// An inline comment can appear anywhere in a line, including in a heading, a list item, or bold text.
+    /// A block comment starts when a line begins with %%, and ends at the next %%. A block comment can include blank lines and Markdown, such as headings and lists. Obsidian hides all of it in Reading view.
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub ofm_comments: bool,
+
+    /// Enables the Obsidian Flavored Markdown's block identifier extension.
+    ///
+    /// A block is labelled by appending `^identifier` to its last line, where the
+    /// identifier is the ASCII letters, numbers and hyphens following the caret:
+    ///
+    /// ```markdown
+    /// Some paragraph ^abc123
+    /// ```
+    ///
+    /// The marker is a `NodeValue::BlockId` node, never
+    /// rendered as text; the labelled block gets an `id` attribute starting with
+    /// the caret.  With [`superscript`][Extension::superscript] enabled a caret
+    /// that has a closing partner belongs to the superscript instead.
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub ofm_block_ids: bool,
+
     /// Wraps embedded image URLs using a function or custom trait object.
     ///
     /// ```rust
@@ -498,6 +624,7 @@ pub struct Extension<'c> {
     ///            "<p><img src=\"https://safe.example.com?url=http://unsafe.example.com/bad.png\" alt=\"\" /></p>\n");
     /// ```
     #[cfg_attr(feature = "arbitrary", arbitrary(value = None))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub image_url_rewriter: Option<Arc<dyn URLRewriter + 'c>>,
 
     /// Wraps link URLs using a function or custom trait object.
@@ -515,6 +642,7 @@ pub struct Extension<'c> {
     ///            "<p><a href=\"https://safe.example.com/norefer?url=http://unsafe.example.com/bad\">my link</a></p>\n");
     /// ```
     #[cfg_attr(feature = "arbitrary", arbitrary(value = None))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub link_url_rewriter: Option<Arc<dyn URLRewriter + 'c>>,
 
     /// Recognizes many emphasis that appear in CJK contexts but are not recognized by plain CommonMark.
@@ -718,11 +846,8 @@ impl Extension<'_> {
     }
 }
 
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-/// Selects between wikilinks with the title first or the URL first.
-pub enum WikiLinksMode {
+pub(crate) enum WikiLinksMode {
     /// Indicates that the URL precedes the title. For example: `[[http://example.com|link
     /// title]]`.
     UrlFirst,
@@ -753,7 +878,10 @@ where
     }
 }
 
+#[non_exhaustive]
 #[derive(Default, Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[cfg_attr(feature = "bon", derive(Builder))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Options for parser functions.
@@ -805,7 +933,7 @@ pub struct Parse<'c> {
     ///
     /// options.parse.tasklist_in_table = true;
     /// assert_eq!(markdown_to_html("| val |\n| - |\n| [ ] |\n", &options),
-    ///            "<table>\n<thead>\n<tr>\n<th>val</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>\n<input type=\"checkbox\" disabled=\"\" /> </td>\n</tr>\n</tbody>\n</table>\n");
+    ///            "<table>\n<thead>\n<tr>\n<th>val</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><input type=\"checkbox\" disabled=\"\" /> </td>\n</tr>\n</tbody>\n</table>\n");
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub tasklist_in_table: bool,
@@ -855,10 +983,10 @@ pub struct Parse<'c> {
     /// # use std::{str, sync::Arc};
     /// # use comrak::{markdown_to_html, options::BrokenLinkReference, Options, ResolvedReference};
     /// let cb = |link_ref: BrokenLinkReference| match link_ref.normalized {
-    ///     "foo" => Some(ResolvedReference {
-    ///         url: "https://www.rust-lang.org/".to_string(),
-    ///         title: "The Rust Language".to_string(),
-    ///     }),
+    ///     "foo" => Some(ResolvedReference::new(
+    ///         "https://www.rust-lang.org/",
+    ///         "The Rust Language",
+    ///     )),
     ///     _ => None,
     /// };
     ///
@@ -876,6 +1004,7 @@ pub struct Parse<'c> {
     ///            A [broken link] renders as text.</p>\n");
     /// ```
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub broken_link_callback: Option<Arc<dyn BrokenLinkCallback + 'c>>,
 
     /// Leave footnote definitions in place in the document tree, rather than
@@ -922,6 +1051,35 @@ pub struct Parse<'c> {
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub leave_footnote_definitions: bool,
+
+    /// Leave link reference definitions in place in the document tree,
+    /// rather than removing them.
+    ///
+    /// ```rust
+    /// # use comrak::{Arena, parse_document, Node, Options};
+    /// let mut options = Options::default();
+    /// let arena = Arena::new();
+    /// let input = "[comrak]: https://comrak.ee\n\nSee [comrak].\n";
+    ///
+    /// fn node_kinds<'a>(doc: Node<'a>) -> Vec<&'static str> {
+    ///   doc.descendants().map(|n| n.data().value.xml_node_name()).collect()
+    /// }
+    ///
+    /// let root = parse_document(&arena, input, &options);
+    /// assert_eq!(
+    ///   node_kinds(root),
+    ///   &["document", "paragraph", "text", "link", "text", "text"],
+    /// );
+    ///
+    /// options.parse.leave_link_reference_definitions = true;
+    /// let root = parse_document(&arena, input, &options);
+    /// assert_eq!(
+    ///   node_kinds(root),
+    ///   &["document", "link_reference_definition", "paragraph", "text", "link", "text", "text"],
+    /// );
+    /// ```
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub leave_link_reference_definitions: bool,
 
     /// Leave escaped characters in an `Escaped` node in the document tree.
     ///
@@ -986,6 +1144,21 @@ pub struct Parse<'c> {
     pub sourcepos_chars: bool,
 }
 
+impl Options<'_> {
+    pub(crate) fn keeps_escaped(&self) -> bool {
+        self.parse.escaped_char_spans || self.render.escaped_char_spans
+    }
+}
+
+impl Parse<'_> {
+    pub(crate) fn default_info(&self) -> Option<&str> {
+        self.default_info_string
+            .as_deref()
+            .map(crate::strings::trim_slice)
+            .filter(|info| !info.is_empty())
+    }
+}
+
 /// The type of the callback used when a reference link is encountered with no
 /// matching reference.
 ///
@@ -1017,6 +1190,7 @@ where
 /// Struct to the broken link callback, containing details on the link reference
 /// which failed to find a match.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct BrokenLinkReference<'l> {
     /// The normalized reference link label. Unicode case folding is applied;
     /// see <https://github.com/commonmark/commonmark-spec/issues/695> for a
@@ -1027,7 +1201,10 @@ pub struct BrokenLinkReference<'l> {
     pub original: &'l str,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[non_exhaustive]
+#[derive(Default, Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[cfg_attr(feature = "bon", derive(Builder))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Options for formatter functions.
@@ -1063,7 +1240,8 @@ pub struct Render {
     #[cfg_attr(feature = "bon", builder(default))]
     pub github_pre_lang: bool,
 
-    /// Enable full info strings for code blocks
+    /// The rest of a fenced code block's info string, after its first word, is
+    /// written in the `data-meta` attribute.
     ///
     /// ```rust
     /// # use comrak::{markdown_to_html, Options};
@@ -1072,9 +1250,8 @@ pub struct Render {
     ///            "<pre><code class=\"language-rust\">fn hello();\n</code></pre>\n");
     ///
     /// options.render.full_info_string = true;
-    /// let html = markdown_to_html("``` rust extra info\nfn hello();\n```\n", &options);
-    /// eprintln!("{}", html);
-    /// assert!(html.contains(r#"data-meta="extra info""#));
+    /// assert_eq!(markdown_to_html("``` rust extra info\nfn hello();\n```\n", &options),
+    ///            "<pre><code class=\"language-rust\" data-meta=\"extra info\">fn hello();\n</code></pre>\n");
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub full_info_string: bool,
@@ -1170,12 +1347,6 @@ pub struct Render {
 
     /// Include source position attributes in HTML and XML output.
     ///
-    /// Sourcepos information is reliable for core block items excluding
-    /// lists and list items, all inlines, and most extensions.
-    /// The description lists extension still has issues; see
-    /// <https://github.com/kivikakk/comrak/blob/3bb6d4ce/src/tests/description_lists.rs#L60-L125>.
-    ///
-    ///
     /// ```rust
     /// # use comrak::{markdown_to_html, Options};
     /// let mut options = Options::default();
@@ -1186,6 +1357,44 @@ pub struct Render {
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub sourcepos: bool,
+
+    /// Pass attributes to default HTML formatters.
+    ///
+    /// This option requires `unsafe` to be turned on to have any effect.
+    ///
+    /// With `unsafe`, the default HTML formatters include attributes in
+    /// their output.  Note that any attributes Comrak itself writes take
+    /// precedence over custom ones.
+    ///
+    /// Without `unsafe`, this option does nothing.  This is because you can
+    /// produce real security vulnerabilities with any kind of custom attribute,
+    /// be it an id, class, or arbitrary pair.  Ask me how I know!  You must
+    /// be prepared to use a real sanitiser with this feature.
+    ///
+    /// Heading adapters, codefence renderers, and math renderers don't respect
+    /// attributes, because they are headstrong and think little of others.
+    ///
+    /// Note that attributes are parsed into the AST when enabled, regardless
+    /// of this option, such that custom formatters always see them, but if a
+    /// custom formatter passes anything back to a default HTML formatter, the
+    /// above paragraph applies.
+    ///
+    /// ```rust
+    /// # use comrak::{markdown_to_html, Options};
+    /// let mut options = Options::default();
+    /// options.extension.link_attributes = true;
+    /// options.render.attributes = true;
+    /// options.render.r#unsafe = true;
+    /// let input = "![Comrak](comrak.png){width=100 .logo}";
+    /// assert_eq!(markdown_to_html(input, &options),
+    ///            "<p><img src=\"comrak.png\" alt=\"Comrak\" class=\"logo\" width=\"100\" /></p>\n");
+    /// let input = "[Comrak](https://comrak.ee){href=https://example.com}";
+    /// assert_eq!(markdown_to_html(input, &options),
+    ///            "<p><a href=\"https://comrak.ee\">Comrak</a></p>\n");
+    /// ```
+    #[cfg(feature = "attributes")]
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub attributes: bool,
 
     /// Wrap escaped characters in a `<span>` to allow any
     /// post-processing to recognize them.
@@ -1369,9 +1578,37 @@ pub struct Render {
     /// ```
     #[cfg_attr(feature = "bon", builder(default))]
     pub compact_html: bool,
+
+    #[cfg(feature = "grid_table")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "grid_table")))]
+    /// Output `<colgroup>` with column widths for grid tables in HTML.
+    ///
+    /// ```rust
+    /// # use comrak::{markdown_to_html, Options};
+    /// let mut options = Options::default();
+    /// options.extension.grid_table = true;
+    /// let input = "+---+-----+--+\n\
+    ///              | a | b   | c|\n\
+    ///              +---+-----+--+\n";
+    /// assert_eq!(
+    ///     markdown_to_html(input, &options),
+    ///     "<table>\n<tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n"
+    /// );
+    ///
+    /// options.render.grid_table_widths = true;
+    /// assert_eq!(
+    ///     markdown_to_html(input, &options),
+    ///     "<table>\n<colgroup>\n<col style=\"width:30%\" />\n<col style=\"width:50%\" />\n\
+    ///      <col style=\"width:20%\" />\n</colgroup>\n\
+    ///      <tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n"
+    /// );
+    /// ```
+    #[cfg_attr(feature = "bon", builder(default))]
+    pub grid_table_widths: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Options for bulleted list rendering in markdown. See [`Render::list_style`] for more details.
 pub enum ListStyleType {
@@ -1385,8 +1622,10 @@ pub enum ListStyleType {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Options for alert rendering in markdown. See [`Render::alert_style`] for more details.
+#[non_exhaustive]
 pub enum AlertStyleType {
     /// `div`s with `class="markdown-alert markdown-alert-<type>"`
     #[default]
@@ -1395,6 +1634,7 @@ pub enum AlertStyleType {
     Semantic,
 }
 
+#[non_exhaustive]
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "bon", derive(Builder))]
 /// Umbrella plugins struct.
@@ -1404,6 +1644,7 @@ pub struct Plugins<'p> {
     pub render: RenderPlugins<'p>,
 }
 
+#[non_exhaustive]
 #[derive(Default, Clone)]
 #[cfg_attr(feature = "bon", derive(Builder))]
 /// Plugins for alternative rendering.
@@ -1420,9 +1661,9 @@ pub struct RenderPlugins<'p> {
     ///
     /// ```rust
     /// # use comrak::{markdown_to_html, Options, options::Plugins, markdown_to_html_with_plugins};
-    /// # use comrak::adapters::SyntaxHighlighterAdapter;
+    /// # use comrak::adapters::{SyntaxHighlightMeta, SyntaxHighlighterAdapter};
     /// use std::borrow::Cow;
-    /// use std::collections::HashMap;
+    /// use std::collections::BTreeMap;
     /// use std::fmt::{self, Write};
     /// let options = Options::default();
     /// let mut plugins = Plugins::default();
@@ -1433,15 +1674,15 @@ pub struct RenderPlugins<'p> {
     ///
     /// pub struct MockAdapter {}
     /// impl SyntaxHighlighterAdapter for MockAdapter {
-    ///     fn write_highlighted(&self, output: &mut dyn fmt::Write, lang: Option<&str>, code: &str) -> fmt::Result {
-    ///         write!(output, "<span class=\"lang-{}\">{}</span>", lang.unwrap(), code)
+    ///     fn write_highlighted(&self, output: &mut dyn fmt::Write, highlight: &SyntaxHighlightMeta<'_>) -> fmt::Result {
+    ///         write!(output, "<span class=\"lang-{}\">{}</span>", highlight.lang, highlight.code)
     ///     }
     ///
-    ///     fn write_pre_tag<'s>(&self, output: &mut dyn fmt::Write, _attributes: HashMap<&'static str, Cow<'s, str>>) -> fmt::Result {
+    ///     fn write_pre_tag<'s>(&self, output: &mut dyn fmt::Write, _highlight: &SyntaxHighlightMeta<'_>, _attributes: BTreeMap<&str, Cow<'s, str>>) -> fmt::Result {
     ///         output.write_str("<pre lang=\"rust\">")
     ///     }
     ///
-    ///     fn write_code_tag<'s>(&self, output: &mut dyn fmt::Write, _attributes: HashMap<&'static str, Cow<'s, str>>) -> fmt::Result {
+    ///     fn write_code_tag<'s>(&self, output: &mut dyn fmt::Write, _highlight: &SyntaxHighlightMeta<'_>, _attributes: BTreeMap<&str, Cow<'s, str>>) -> fmt::Result {
     ///         output.write_str("<code class=\"language-rust\">")
     ///     }
     /// }

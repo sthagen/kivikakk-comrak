@@ -4,10 +4,12 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::convert::TryFrom;
 
+use crate::ctype::isspace;
 #[cfg(feature = "phoenix_heex")]
 pub use crate::parser::phoenix_heex::{HeexNode, NodeHeexBlock};
 #[cfg(feature = "shortcodes")]
 pub use crate::parser::shortcodes::NodeShortCode;
+use crate::strings::{self, Case};
 use crate::{arena_tree, options::AlertStyleType};
 
 /// Shorthand for checking if a node's value matches the given expression.
@@ -24,8 +26,54 @@ macro_rules! node_matches {
     }};
 }
 
+// `&str` fields are implicitly borrowed by Serde, resulting in `'de: 'static`
+// bound. Use type alias to deserialize `NodeValue` from any input
+//
+// <https://serde.rs/lifetimes.html#borrowing-data-in-a-derived-impl>
+// <https://users.rust-lang.org/t/how-to-deserialize-a-struct-from-json-which-contains-static-str/92859/8>
+type StaticStr = &'static str;
+
+pub(crate) const ESCAPED_TAGS: [&str; 5] = ["~", "~~", "==", "++", "|"];
+
+/// Deserializes the tag of [`NodeValue::EscapedTag`] into a `'static' string`.
+/// Possible tags are in `parser::inlines::Subject::insert_emph`.
+#[cfg(feature = "serde")]
+fn deserialize_escaped_tag<'de, D>(deserializer: D) -> Result<StaticStr, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tag = <String as serde::Deserialize>::deserialize(deserializer)?;
+    ESCAPED_TAGS.into_iter().find(|t| *t == tag).ok_or_else(|| {
+        <D::Error as serde::de::Error>::custom(format!("unknown escaped tag: {tag:?}"))
+    })
+}
+
+#[cfg(feature = "serde")]
+mod ascii_char {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(b: &u8, s: S) -> Result<S::Ok, S::Error> {
+        match *b {
+            0 => s.serialize_none(),
+            b => s.serialize_some(&(b as char)),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        match Option::<char>::deserialize(d)? {
+            None => Ok(0),
+            Some(c) if c.is_ascii() && c != '\0' => Ok(c as u8),
+            Some(c) => Err(D::Error::custom(format!(
+                "expected ASCII character, got {c:?}"
+            ))),
+        }
+    }
+}
+
 /// The core AST node enum.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(test, derive(strum::EnumDiscriminants))]
 #[cfg_attr(
     test,
@@ -38,7 +86,7 @@ pub enum NodeValue {
     /// Non-Markdown front matter.  Treated as an opaque blob.
     FrontMatter(String),
 
-    /// **Block**. A [block quote](https://github.github.com/gfm/#block-quotes).  Contains other
+    /// **Block**. A [block quote](https://spec.commonmark.org/0.31.2/#block-quotes).  Contains other
     /// **blocks**.
     ///
     /// ```markdown
@@ -46,8 +94,8 @@ pub enum NodeValue {
     /// ```
     BlockQuote,
 
-    /// **Block**.  A [list](https://github.github.com/gfm/#lists).  Contains
-    /// [list items](https://github.github.com/gfm/#list-items).
+    /// **Block**.  A [list](https://spec.commonmark.org/0.31.2/#lists).  Contains
+    /// [list items](https://spec.commonmark.org/0.31.2/#list-items).
     ///
     /// ```markdown
     /// * An unordered list
@@ -58,11 +106,11 @@ pub enum NodeValue {
     /// ```
     List(NodeList),
 
-    /// **Block**.  A [list item](https://github.github.com/gfm/#list-items).  Contains other
+    /// **Block**.  A [list item](https://spec.commonmark.org/0.31.2/#list-items).  Contains other
     /// **blocks**.
     Item(NodeList),
 
-    /// **Block**. A description list, enabled with `ext_description_lists` option.  Contains
+    /// **Block**. A description list, enabled with `description_lists` option.  Contains
     /// description items.
     ///
     /// It is required to put a blank line between terms and details.
@@ -87,12 +135,12 @@ pub enum NodeValue {
     /// **Block**. Details of an item in a definition list.
     DescriptionDetails,
 
-    /// **Block**. A code block; may be [fenced](https://github.github.com/gfm/#fenced-code-blocks)
-    /// or [indented](https://github.github.com/gfm/#indented-code-blocks).  Contains raw text
+    /// **Block**. A code block; may be [fenced](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)
+    /// or [indented](https://spec.commonmark.org/0.31.2/#indented-code-blocks).  Contains raw text
     /// which is not parsed as Markdown, although is HTML escaped.
     CodeBlock(Box<NodeCodeBlock>),
 
-    /// **Block**. A [HTML block](https://github.github.com/gfm/#html-blocks).  Contains raw text
+    /// **Block**. A [HTML block](https://spec.commonmark.org/0.31.2/#html-blocks).  Contains raw text
     /// which is neither parsed as Markdown nor HTML escaped.
     HtmlBlock(NodeHtmlBlock),
 
@@ -101,17 +149,21 @@ pub enum NodeValue {
     /// which is neither parsed as Markdown nor HTML escaped.
     HeexBlock(Box<NodeHeexBlock>),
 
-    /// **Block**. A [paragraph](https://github.github.com/gfm/#paragraphs).  Contains **inlines**.
+    /// **Block**. A [paragraph](https://spec.commonmark.org/0.31.2/#paragraphs).  Contains **inlines**.
     Paragraph,
 
-    /// **Block**. A heading; may be an [ATX heading](https://github.github.com/gfm/#atx-headings)
-    /// or a [setext heading](https://github.github.com/gfm/#setext-headings). Contains
+    /// **Block**. A heading; may be an [ATX heading](https://spec.commonmark.org/0.31.2/#atx-headings)
+    /// or a [setext heading](https://spec.commonmark.org/0.31.2/#setext-headings). Contains
     /// **inlines**.
     Heading(NodeHeading),
 
-    /// **Block**. A [thematic break](https://github.github.com/gfm/#thematic-breaks).  Has no
+    /// **Block**. A [thematic break](https://spec.commonmark.org/0.31.2/#thematic-breaks).  Has no
     /// children.
-    ThematicBreak,
+    ThematicBreak(NodeThematicBreak),
+
+    /// **Block**. A [link reference definition](https://spec.commonmark.org/0.31.2/#link-reference-definitions).
+    /// Has no children.  Only parsed into an AST with `parse.leave_link_reference_definitions`.
+    LinkReferenceDefinition(Box<NodeLinkReferenceDefinition>),
 
     /// **Block**. A footnote definition.  The `String` is the footnote's name.
     /// Contains other **blocks**.
@@ -121,14 +173,25 @@ pub enum NodeValue {
     /// Contains table rows.
     Table(Box<NodeTable>),
 
-    /// **Block**. A table row.  The `bool` represents whether the row is the header row or not.
-    /// Contains table cells.
-    TableRow(bool),
+    /// **Block**. A table row.  Contains table cells.
+    TableRow(NodeTableRow),
 
     /// **Block**.  A table cell.  Contains **inlines**.
     TableCell,
 
-    /// **Inline**.  [Textual content](https://github.github.com/gfm/#textual-content).  All text
+    #[cfg(feature = "grid_table")]
+    /// **Block**.  A grid table.  Contains `GridTableRow`s.
+    GridTable(Box<NodeGridTable>),
+
+    #[cfg(feature = "grid_table")]
+    /// **Block**. A row of a grid table.  Contains `GridTableCell`s.
+    GridTableRow(GridTableSection),
+
+    #[cfg(feature = "grid_table")]
+    /// **Block**. A cell in a grid table row.  Contains **blocks**.
+    GridTableCell(NodeGridTableCell),
+
+    /// **Inline**.  [Textual content](https://spec.commonmark.org/0.31.2/#textual-content).  All text
     /// in a document will be contained in a `Text` node.
     Text(Cow<'static, str>),
 
@@ -137,18 +200,18 @@ pub enum NodeValue {
     /// `None` if the item is unchecked.
     TaskItem(NodeTaskItem),
 
-    /// **Inline**.  A [soft line break](https://github.github.com/gfm/#soft-line-breaks).  If
+    /// **Inline**.  A [soft line break](https://spec.commonmark.org/0.31.2/#soft-line-breaks).  If
     /// the `hardbreaks` option is set in `Options` during formatting, it will be formatted
     /// as a `LineBreak`.
     SoftBreak,
 
-    /// **Inline**.  A [hard line break](https://github.github.com/gfm/#hard-line-breaks).
+    /// **Inline**.  A [hard line break](https://spec.commonmark.org/0.31.2/#hard-line-breaks).
     LineBreak,
 
-    /// **Inline**.  A [code span](https://github.github.com/gfm/#code-spans).
+    /// **Inline**.  A [code span](https://spec.commonmark.org/0.31.2/#code-spans).
     Code(NodeCode),
 
-    /// **Inline**.  [Raw HTML](https://github.github.com/gfm/#raw-html) contained inline.
+    /// **Inline**.  [Raw HTML](https://spec.commonmark.org/0.31.2/#raw-html) contained inline.
     HtmlInline(String),
 
     #[cfg(feature = "phoenix_heex")]
@@ -160,16 +223,16 @@ pub enum NodeValue {
     /// HTML output. It can only be created programmatically, and is never parsed from input.
     Raw(String),
 
-    /// **Inline**.  [Emphasized](https://github.github.com/gfm/#emphasis-and-strong-emphasis)
+    /// **Inline**.  [Emphasized](https://spec.commonmark.org/0.31.2/#emphasis-and-strong-emphasis)
     /// text.
-    Emph,
+    Emph(NodeEmph),
 
-    /// **Inline**.  [Strong](https://github.github.com/gfm/#emphasis-and-strong-emphasis) text.
-    Strong,
+    /// **Inline**.  [Strong](https://spec.commonmark.org/0.31.2/#emphasis-and-strong-emphasis) text.
+    Strong(NodeStrong),
 
     /// **Inline**.  [Strikethrough](https://github.github.com/gfm/#strikethrough-extension-) text
     /// per the GFM spec.
-    Strikethrough,
+    Strikethrough(NodeStrikethrough),
 
     /// ***Inline**. [Highlight](https://www.markdownlang.com/extended/highlight.html) / mark text
     Highlight,
@@ -177,14 +240,14 @@ pub enum NodeValue {
     /// **Inline**. Inserted text, rendered as `<ins>`.
     Insert,
 
-    /// **Inline**.  Superscript.  Enabled with `ext_superscript` option.
+    /// **Inline**.  Superscript.  Enabled with `superscript` option.
     Superscript,
 
-    /// **Inline**.  A [link](https://github.github.com/gfm/#links) to some URL, with possible
+    /// **Inline**.  A [link](https://spec.commonmark.org/0.31.2/#links) to some URL, with possible
     /// title.
     Link(Box<NodeLink>),
 
-    /// **Inline**.  An [image](https://github.github.com/gfm/#images).
+    /// **Inline**.  An [image](https://spec.commonmark.org/0.31.2/#images).
     Image(Box<NodeLink>),
 
     /// **Inline**.  A footnote reference.
@@ -206,7 +269,12 @@ pub enum NodeValue {
     ///
     Math(NodeMath),
 
-    /// **Block**. A [multiline block quote](https://github.github.com/gfm/#block-quotes).  Spans multiple
+    /// **Block**. A math block delimited by standalone `$$` lines.  Enabled with the
+    /// `math_dollars` and `math_dollars_block` options.  Contains raw text which is not
+    /// parsed as Markdown, although is HTML escaped.
+    MathBlock(Box<NodeMathBlock>),
+
+    /// **Block**. A [multiline block quote](https://spec.commonmark.org/0.31.2/#block-quotes).  Spans multiple
     /// lines and contains other **blocks**.
     ///
     /// ```markdown
@@ -219,7 +287,7 @@ pub enum NodeValue {
     /// ```
     MultilineBlockQuote(NodeMultilineBlockQuote),
 
-    /// **Inline**.  A character that has been [escaped](https://github.github.com/gfm/#backslash-escapes)
+    /// **Inline**.  A character that has been [escaped](https://spec.commonmark.org/0.31.2/#backslash-escapes)
     ///
     /// Included in the document tree only if the `escaped_char_spans` [parse
     /// option](crate::options::ParseBuilder::escaped_char_spans) and/or [render
@@ -243,11 +311,24 @@ pub enum NodeValue {
 
     /// **Inline**. Text surrounded by escaped markup. Enabled with `spoiler` option.
     /// The `&'static str` is the tag to be escaped.
-    EscapedTag(&'static str),
+    EscapedTag(
+        #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_escaped_tag"))]
+        StaticStr,
+    ),
 
     /// **Block**. GitHub style alert boxes which uses a modified blockquote syntax.
     /// Enabled with the `alerts` option.
     Alert(Box<NodeAlert>),
+
+    /// **Block**. An Obsidian style callout.  Contains other **blocks**.
+    /// The first child may be a [`NodeValue::CalloutTitle`] container holding
+    /// the custom title; all remaining children are the callout body.
+    Callout(Box<NodeCallout>),
+
+    /// **Block**. A container for a callout's custom title.  Contains other
+    /// **blocks**, which may include inlines themselves (e.g. a `Paragraph`).
+    /// Never has inlines directly.
+    CalloutTitle,
 
     /// **Block**. Block scoped subscript that acts similar to a header.
     /// Enabled with `subtext` option.
@@ -265,10 +346,22 @@ pub enum NodeValue {
     /// :::
     /// ```
     BlockDirective(Box<NodeBlockDirective>),
+
+    /// **Inline**. An Obsidian block identifier marker (`^abc123`).  Enabled with
+    /// the `ofm_block_ids` option.  Has no children, and is never rendered as
+    /// visible text; it labels the block whose content ends with it.
+    BlockId(Box<NodeBlockId>),
+
+    /// **Inline**. An inline comment span. Enabled with `ofm_comments` option.
+    CommentInline(NodeComment),
+
+    /// **Block**. A block comment span. Enabled with `ofm_comments` option.
+    MultilineComment(NodeCommentBlock),
 }
 
 /// Alignment of a single table cell.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TableAlignment {
     /// Cell content is unaligned.
     None,
@@ -296,6 +389,8 @@ impl TableAlignment {
 
 /// The metadata of a table
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeTable {
     /// The table alignments
     pub alignments: Vec<TableAlignment>,
@@ -310,8 +405,155 @@ pub struct NodeTable {
     pub num_nonempty_cells: usize,
 }
 
+impl NodeTable {
+    /// Create a new `NodeTable` with the given alignments.
+    pub fn new(alignments: Vec<TableAlignment>) -> Self {
+        NodeTable {
+            num_columns: alignments.len(),
+            alignments,
+            num_rows: 0,
+            num_nonempty_cells: 0,
+        }
+    }
+}
+
+/// Metadata for a table row.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NodeTableRow {
+    /// Whether the table row is a header row.
+    pub header: bool,
+}
+
+impl NodeTableRow {
+    /// Create a new `NodeTableRow`.
+    pub fn new(header: bool) -> Self {
+        NodeTableRow { header }
+    }
+}
+
+/// Metadata for an emphasis node.  Intentionally left blank.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NodeEmph {}
+
+/// Metadata for a strong node.  Intentionally left blank.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NodeStrong {}
+
+/// Metadata for a strikethrough node.  Intentionally left blank.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NodeStrikethrough {}
+
+/// Metadata for a thematic break node.  Intentionally left blank.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NodeThematicBreak {}
+
+#[cfg(feature = "grid_table")]
+/// A grid table.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeGridTable {
+    /// The table's column definitions.
+    pub columns: Vec<GridTableColumn>,
+}
+
+#[cfg(feature = "grid_table")]
+impl NodeGridTable {
+    /// Create a new `NodeGridTable` with the given columns.
+    pub fn new(columns: Vec<GridTableColumn>) -> Self {
+        NodeGridTable { columns }
+    }
+}
+
+#[cfg(feature = "grid_table")]
+/// A column in a grid table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct GridTableColumn {
+    /// The alignment of this column, if any.
+    pub alignment: TableAlignment,
+
+    /// The column's width, in terms of display columns inside the borders.  Excludes the border characters themselves.  Wide characters (e.g. CJK) count as 2.
+    pub width: usize,
+}
+
+#[cfg(feature = "grid_table")]
+impl GridTableColumn {
+    /// Create a new `GridTableColumn` with the given alignment and width.
+    pub fn new(alignment: TableAlignment, width: usize) -> Self {
+        GridTableColumn { alignment, width }
+    }
+}
+
+#[cfg(feature = "grid_table")]
+/// The type of a grid table section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum GridTableSection {
+    /// Like HTML `<thead>`.
+    Head,
+
+    /// Like HTML `<tbody>`.
+    Body,
+
+    /// Like HTML `<tfoot>`.
+    Foot,
+}
+
+#[cfg(feature = "grid_table")]
+impl GridTableSection {
+    pub(crate) fn xml_name(&self) -> &'static str {
+        match *self {
+            GridTableSection::Head => "head",
+            GridTableSection::Body => "body",
+            GridTableSection::Foot => "foot",
+        }
+    }
+}
+
+#[cfg(feature = "grid_table")]
+/// A cell in a grid table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeGridTableCell {
+    /// The cell's starting column index; 0-based.
+    pub column: usize,
+
+    /// The cell's span in columns.
+    pub colspan: usize,
+
+    /// The cell's span in rows.
+    pub rowspan: usize,
+}
+
+#[cfg(feature = "grid_table")]
+impl NodeGridTableCell {
+    /// Create a new `NodeGridTableCell` with the given starting column and spans.
+    pub fn new(column: usize, colspan: usize, rowspan: usize) -> Self {
+        NodeGridTableCell {
+            column,
+            colspan,
+            rowspan,
+        }
+    }
+}
+
 /// A task list item's contents, and where it was found
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeTaskItem {
     /// The symbol within the brackets used to mark the task item as checked,
     /// or `None` if unchecked.
@@ -321,8 +563,20 @@ pub struct NodeTaskItem {
     pub symbol_sourcepos: Sourcepos,
 }
 
-/// An inline [code span](https://github.github.com/gfm/#code-spans).
+impl NodeTaskItem {
+    /// Create a new `NodeTaskItem` with the given symbol.
+    pub fn new(symbol: Option<char>) -> Self {
+        NodeTaskItem {
+            symbol,
+            symbol_sourcepos: Sourcepos::default(),
+        }
+    }
+}
+
+/// An inline [code span](https://spec.commonmark.org/0.31.2/#code-spans).
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeCode {
     /// The number of backticks
     pub num_backticks: usize,
@@ -334,8 +588,20 @@ pub struct NodeCode {
     pub literal: String,
 }
 
+impl NodeCode {
+    /// Create a new `NodeCode` with the given literal.
+    pub fn new(literal: impl Into<String>) -> Self {
+        NodeCode {
+            num_backticks: 0,
+            literal: literal.into(),
+        }
+    }
+}
+
 /// The details of a link's destination, or an image's source.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeLink {
     /// The URL for the link destination or image source.
     pub url: String,
@@ -345,17 +611,79 @@ pub struct NodeLink {
     /// Note this field is used for the `title` attribute by the HTML formatter even for images;
     /// `alt` text is supplied in the image inline text.
     pub title: String,
+
+    /// The case-folded reference label used to resolve this link's URL
+    /// and title, if any.
+    pub reference: Option<String>,
+}
+
+impl NodeLink {
+    /// Create a new `NodeLink` with the given URL and title.
+    pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
+        NodeLink {
+            url: url.into(),
+            title: title.into(),
+            reference: None,
+        }
+    }
+}
+
+/// The details of a link reference definition.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeLinkReferenceDefinition {
+    /// The label; whitespace is trimmed and collapsed.
+    pub label: String,
+
+    /// The case-normalised label, used for matching with links.
+    pub normalized_label: String,
+
+    /// The URL.
+    pub url: String,
+
+    /// The title.
+    pub title: String,
+}
+
+impl NodeLinkReferenceDefinition {
+    /// Create a new `NodeLinkReferenceDefinition` with the given label, URL and title.
+    pub fn new(label: &str, url: impl Into<String>, title: impl Into<String>) -> Self {
+        NodeLinkReferenceDefinition {
+            label: strings::normalize_label(label, Case::Preserve),
+            normalized_label: strings::normalize_label(label, Case::Fold),
+            url: url.into(),
+            title: title.into(),
+        }
+    }
 }
 
 /// The details of a wikilink's destination.
+/// For both `[[link]]` and `![[embed]]` syntax
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeWikiLink {
     /// The URL for the link destination.
     pub url: String,
+    /// If true, this is an embed link, otherwise a normal link.
+    pub embed: bool,
+}
+
+impl NodeWikiLink {
+    /// Create a new `NodeWikiLink` with the given URL and embedded..ness.
+    pub fn new(url: impl Into<String>, embed: bool) -> Self {
+        NodeWikiLink {
+            url: url.into(),
+            embed,
+        }
+    }
 }
 
 /// The metadata of a list; the kind of list, the delimiter used and so on.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeList {
     /// The kind of list (bullet (unordered) or ordered).
     pub list_type: ListType,
@@ -373,9 +701,10 @@ pub struct NodeList {
     pub delimiter: ListDelimType,
 
     /// For bullet lists, the character used for each bullet.
+    #[cfg_attr(feature = "serde", serde(with = "ascii_char"))]
     pub bullet_char: u8,
 
-    /// Whether the list is [tight](https://github.github.com/gfm/#tight), i.e. whether the
+    /// Whether the list is [tight](https://spec.commonmark.org/0.31.2/#tight), i.e. whether the
     /// paragraphs are wrapped in `<p>` tags when formatted as HTML.
     pub tight: bool,
 
@@ -383,8 +712,33 @@ pub struct NodeList {
     pub is_task_list: bool,
 }
 
+impl NodeList {
+    /// Create a new bullet `NodeList` with the given bullet character and tightness.
+    pub fn bullet(bullet_char: u8, tight: bool) -> Self {
+        NodeList {
+            list_type: ListType::Bullet,
+            bullet_char,
+            tight,
+            ..NodeList::default()
+        }
+    }
+
+    /// Create a new ordered `NodeList` with the given starting number, delimiter type, and tightness.
+    pub fn ordered(start: usize, delimiter: ListDelimType, tight: bool) -> Self {
+        NodeList {
+            list_type: ListType::Ordered,
+            start,
+            delimiter,
+            tight,
+            ..NodeList::default()
+        }
+    }
+}
+
 /// The metadata of a description list
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeDescriptionItem {
     /// Number of spaces before the list marker.
     pub marker_offset: usize,
@@ -392,13 +746,24 @@ pub struct NodeDescriptionItem {
     /// Number of characters between the start of the list marker and the item text (including the list marker(s)).
     pub padding: usize,
 
-    /// Whether the list is [tight](https://github.github.com/gfm/#tight), i.e. whether the
+    /// Whether the list is [tight](https://spec.commonmark.org/0.31.2/#tight), i.e. whether the
     /// paragraphs are wrapped in `<p>` tags when formatted as HTML.
     pub tight: bool,
 }
 
+impl NodeDescriptionItem {
+    /// Create a new `NodeDescriptionItem` with the given tightness.
+    pub fn new(tight: bool) -> Self {
+        NodeDescriptionItem {
+            tight,
+            ..NodeDescriptionItem::default()
+        }
+    }
+}
+
 /// The type of list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ListType {
     /// A bullet list, i.e. an unordered list.
     #[default]
@@ -410,6 +775,7 @@ pub enum ListType {
 
 /// The delimiter for ordered lists, i.e. the character which appears after each number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ListDelimType {
     /// A period character `.`.
     #[default]
@@ -430,11 +796,14 @@ impl ListDelimType {
 
 /// The metadata and data of a code block (fenced or indented).
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeCodeBlock {
     /// Whether the code block is fenced.
     pub fenced: bool,
 
     /// For fenced code blocks, the fence character itself (`` ` `` or `~`).
+    #[cfg_attr(feature = "serde", serde(with = "ascii_char"))]
     pub fence_char: u8,
 
     /// For fenced code blocks, the length of the fence.
@@ -443,7 +812,7 @@ pub struct NodeCodeBlock {
     /// For fenced code blocks, the indentation level of the code within the block.
     pub fence_offset: usize,
 
-    /// For fenced code blocks, the [info string](https://github.github.com/gfm/#info-string) after
+    /// For fenced code blocks, the [info string](https://spec.commonmark.org/0.31.2/#info-string) after
     /// the opening fence, if any.
     pub info: String,
 
@@ -457,8 +826,43 @@ pub struct NodeCodeBlock {
     pub closed: bool,
 }
 
+impl NodeCodeBlock {
+    /// Create a new fenced `NodeCodeBlock` with the given info string and literal content.
+    pub fn fenced(info: impl Into<String>, literal: impl Into<String>) -> Self {
+        NodeCodeBlock {
+            fenced: true,
+            fence_char: b'`',
+            fence_length: 3,
+            fence_offset: 0,
+            info: info.into(),
+            literal: literal.into(),
+            closed: true,
+        }
+    }
+
+    /// Create a new indented `NodeCodeBlock` with the given literal content.
+    pub fn indented(literal: impl Into<String>) -> Self {
+        NodeCodeBlock {
+            literal: literal.into(),
+            closed: true,
+            ..NodeCodeBlock::default()
+        }
+    }
+
+    pub(crate) fn is_math(&self, options: &crate::Options) -> bool {
+        let lang_end = self
+            .info
+            .bytes()
+            .position(isspace)
+            .unwrap_or(self.info.len());
+        options.extension.math_code && &self.info[..lang_end] == "math"
+    }
+}
+
 /// The metadata of a heading.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeHeading {
     /// The level of the header; from 1 to 6 for ATX headings, 1 or 2 for setext headings.
     pub level: u8,
@@ -471,8 +875,21 @@ pub struct NodeHeading {
     pub closed: bool,
 }
 
+impl NodeHeading {
+    /// Create a new `NodeHeading` with the given level.
+    pub fn new(level: u8) -> Self {
+        NodeHeading {
+            level,
+            setext: false,
+            closed: false,
+        }
+    }
+}
+
 /// The metadata of an included HTML block.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeHtmlBlock {
     /// The HTML block's type
     pub block_type: u8,
@@ -482,8 +899,20 @@ pub struct NodeHtmlBlock {
     pub literal: String,
 }
 
+impl NodeHtmlBlock {
+    /// Create a new `NodeHtmlBlock` with the given literal content.
+    pub fn new(literal: impl Into<String>) -> Self {
+        NodeHtmlBlock {
+            block_type: 0,
+            literal: literal.into(),
+        }
+    }
+}
+
 /// The metadata of a footnote definition.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeFootnoteDefinition {
     /// The name of the footnote.
     pub name: String,
@@ -492,8 +921,20 @@ pub struct NodeFootnoteDefinition {
     pub total_references: u32,
 }
 
+impl NodeFootnoteDefinition {
+    /// Create a new `NodeFootnoteDefinition` with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        NodeFootnoteDefinition {
+            name: name.into(),
+            total_references: 0,
+        }
+    }
+}
+
 /// The metadata of a footnote reference.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeFootnoteReference {
     /// The name of the footnote.
     pub name: String,
@@ -508,8 +949,20 @@ pub struct NodeFootnoteReference {
     pub ix: u32,
 }
 
+impl NodeFootnoteReference {
+    /// Create a new `NodeFootnoteReference` with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        NodeFootnoteReference {
+            name: name.into(),
+            ..NodeFootnoteReference::default()
+        }
+    }
+}
+
 /// The metadata of a multiline blockquote.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeMultilineBlockQuote {
     /// The length of the fence.
     pub fence_length: usize,
@@ -520,6 +973,8 @@ pub struct NodeMultilineBlockQuote {
 
 /// An inline math span
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeMath {
     /// Whether this is dollar math (`$` or `$$`).
     /// `false` indicates it is code math
@@ -535,8 +990,111 @@ pub struct NodeMath {
     pub literal: String,
 }
 
+impl NodeMath {
+    /// Create a new `NodeMath` with the given literal content and displayness.
+    pub fn new(literal: impl Into<String>, display_math: bool) -> Self {
+        NodeMath {
+            dollar_math: true,
+            display_math,
+            literal: literal.into(),
+        }
+    }
+}
+
+/// A block math span delimited by standalone `$$` lines.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeMathBlock {
+    /// The indentation level of the opening fence marker.
+    pub fence_offset: usize,
+
+    /// The literal contents of the math block, excluding the delimiter lines.
+    pub literal: String,
+
+    /// Whether this math block was explicitly closed by a closing fence.
+    pub closed: bool,
+}
+
+impl NodeMathBlock {
+    /// Create a new `NodeMathBlock` with the given literal content.
+    pub fn new(literal: impl Into<String>) -> Self {
+        NodeMathBlock {
+            fence_offset: 0,
+            literal: literal.into(),
+            closed: true,
+        }
+    }
+}
+
+/// The metadata of an Obsidian block identifier marker.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeBlockId {
+    /// The identifier itself, without the leading `^` and with the original
+    /// casing preserved.
+    pub name: String,
+}
+
+impl NodeBlockId {
+    /// Create a new `NodeBlockId` with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        NodeBlockId { name: name.into() }
+    }
+}
+
+/// An inline comment span
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeComment {
+    /// The literal contents of the comment span.
+    /// As the contents are not interpreted as Markdown at all,
+    /// they are contained within this structure,
+    /// rather than inserted into a child inline of any kind.
+    /// The %% markers are not included in the literal.
+    pub literal: String,
+}
+
+impl NodeComment {
+    /// Create a new `NodeComment` with the given literal content.
+    pub fn new(literal: impl Into<String>) -> Self {
+        NodeComment {
+            literal: literal.into(),
+        }
+    }
+}
+
+/// A block comment span
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeCommentBlock {
+    /// The literal contents of the comment block.
+    /// As the contents are not interpreted as Markdown at all,
+    /// they are contained within this structure,
+    /// rather than inserted into a child inline of any kind.
+    pub literal: String,
+
+    /// Whether this comment block was explicitly closed by a closing fence.
+    pub closed: bool,
+}
+
+impl NodeCommentBlock {
+    /// Create a new `NodeCommentBlock` with the given literal content.
+    pub fn new(literal: impl Into<String>) -> Self {
+        NodeCommentBlock {
+            literal: literal.into(),
+            closed: true,
+        }
+    }
+}
+
 /// The metadata of an Alert node.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeAlert {
     /// Type of alert
     pub alert_type: AlertType,
@@ -554,8 +1112,94 @@ pub struct NodeAlert {
     pub fence_offset: usize,
 }
 
+impl NodeAlert {
+    /// Create a new `NodeAlert` with the given type and title.
+    pub fn new(alert_type: AlertType, title: Option<String>) -> Self {
+        NodeAlert {
+            alert_type,
+            title,
+            multiline: false,
+            fence_length: 0,
+            fence_offset: 0,
+        }
+    }
+}
+
+/// The initial fold state of a callout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CalloutFold {
+    /// The callout is not foldable.
+    None,
+
+    /// The callout is foldable and initially expanded.
+    Expanded,
+
+    /// The callout is foldable and initially collapsed.
+    Collapsed,
+}
+
+/// The metadata of a callout node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct NodeCallout {
+    /// The normalized callout type.
+    pub callout_type: String,
+
+    /// The raw metadata after the `|` separator, if any.
+    pub metadata: Option<String>,
+
+    /// The initial fold state.
+    pub fold: CalloutFold,
+}
+
+impl NodeCallout {
+    /// Create a new `NodeCallout` with the given type, metadata, and initial fold state.
+    pub fn new(
+        callout_type: impl Into<String>,
+        metadata: Option<String>,
+        fold: CalloutFold,
+    ) -> Self {
+        NodeCallout {
+            callout_type: callout_type.into(),
+            metadata,
+            fold,
+        }
+    }
+
+    /// Returns the default title for a callout type.
+    ///
+    /// Hyphens are replaced with spaces, the result is lowercased, and the
+    /// first UTF-16 code unit is uppercased.
+    pub fn default_title(&self) -> String {
+        let spaced: String = self
+            .callout_type
+            .chars()
+            .map(|c| if c == '-' { ' ' } else { c })
+            .collect();
+        let lower = spaced.to_lowercase();
+        if let Some(first) = lower.chars().next() {
+            let first_len = first.len_utf8();
+            let rest = &lower[first_len..];
+            if first.len_utf16() == 1 {
+                // BMP: uppercase may expand (e.g. ß -> SS).
+                let upper_first: String = first.to_uppercase().collect();
+                format!("{}{}", upper_first, rest)
+            } else {
+                // Non-BMP: keep as-is (lowercase).
+                lower
+            }
+        } else {
+            lower
+        }
+    }
+}
+
 /// The type of alert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum AlertType {
     /// Useful information that users should know, even when skimming content
     #[default]
@@ -605,6 +1249,8 @@ impl AlertType {
 
 /// The metadata of a container block directive node.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct NodeBlockDirective {
     /// The length of the fence.
     pub fence_length: usize,
@@ -614,6 +1260,17 @@ pub struct NodeBlockDirective {
 
     /// The info string after the opening fence, if any.
     pub info: String,
+}
+
+impl NodeBlockDirective {
+    /// Create a new `NodeBlockDirective` with the given info string.
+    pub fn new(info: impl Into<String>) -> Self {
+        NodeBlockDirective {
+            fence_length: 0,
+            fence_offset: 0,
+            info: info.into(),
+        }
+    }
 }
 
 /// Attributes on the node, if any.
@@ -646,6 +1303,8 @@ pub struct NodeBlockDirective {
 /// the block offset, or you'll get an unwanted code block!
 #[cfg(feature = "attributes")]
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Attributes {
     /// The id attribute, if any; specified like `#id` (last wins).
     pub id: Option<String>,
@@ -662,6 +1321,7 @@ impl NodeValue {
     pub fn block(&self) -> bool {
         match *self {
             NodeValue::Document
+            | NodeValue::FrontMatter(_)
             | NodeValue::BlockQuote
             | NodeValue::FootnoteDefinition(_)
             | NodeValue::List(..)
@@ -672,17 +1332,26 @@ impl NodeValue {
             | NodeValue::Item(..)
             | NodeValue::CodeBlock(..)
             | NodeValue::HtmlBlock(..)
+            | NodeValue::MathBlock(..)
             | NodeValue::Paragraph
             | NodeValue::Heading(..)
-            | NodeValue::ThematicBreak
+            | NodeValue::ThematicBreak(..)
+            | NodeValue::LinkReferenceDefinition(_)
             | NodeValue::Table(..)
             | NodeValue::TableRow(..)
             | NodeValue::TableCell
             | NodeValue::TaskItem(..)
             | NodeValue::MultilineBlockQuote(_)
+            | NodeValue::MultilineComment(_)
             | NodeValue::Alert(_)
+            | NodeValue::Callout(_)
+            | NodeValue::CalloutTitle
             | NodeValue::Subtext => true,
             NodeValue::BlockDirective(_) => true,
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTable(..)
+            | NodeValue::GridTableRow(..)
+            | NodeValue::GridTableCell(..) => true,
             #[cfg(feature = "phoenix_heex")]
             NodeValue::HeexBlock(..) => true,
             _ => false,
@@ -740,23 +1409,31 @@ impl NodeValue {
             NodeValue::HeexBlock(..) => "heex_block",
             NodeValue::Paragraph => "paragraph",
             NodeValue::Heading(..) => "heading",
-            NodeValue::ThematicBreak => "thematic_break",
+            NodeValue::ThematicBreak(..) => "thematic_break",
+            NodeValue::LinkReferenceDefinition(_) => "link_reference_definition",
             NodeValue::Table(..) => "table",
-            NodeValue::TableRow(..) => "table_row",
+            NodeValue::TableRow(NodeTableRow { header: true }) => "table_header",
+            NodeValue::TableRow(NodeTableRow { header: false }) => "table_row",
             NodeValue::TableCell => "table_cell",
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTable(..) => "grid_table",
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTableRow(..) => "grid_table_row",
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTableCell(..) => "grid_table_cell",
             NodeValue::Text(..) => "text",
             NodeValue::SoftBreak => "softbreak",
             NodeValue::LineBreak => "linebreak",
             NodeValue::Image(..) => "image",
             NodeValue::Link(..) => "link",
-            NodeValue::Emph => "emph",
-            NodeValue::Strong => "strong",
+            NodeValue::Emph(..) => "emph",
+            NodeValue::Strong(..) => "strong",
             NodeValue::Code(..) => "code",
             NodeValue::HtmlInline(..) => "html_inline",
             #[cfg(feature = "phoenix_heex")]
             NodeValue::HeexInline(..) => "heex_inline",
             NodeValue::Raw(..) => "raw",
-            NodeValue::Strikethrough => "strikethrough",
+            NodeValue::Strikethrough(..) => "strikethrough",
             NodeValue::Highlight => "highlight",
             NodeValue::Insert => "insert",
             NodeValue::FrontMatter(_) => "frontmatter",
@@ -768,12 +1445,17 @@ impl NodeValue {
             NodeValue::MultilineBlockQuote(_) => "multiline_block_quote",
             NodeValue::Escaped => "escaped",
             NodeValue::Math(..) => "math",
+            NodeValue::MathBlock(..) => "math_block",
             NodeValue::WikiLink(..) => "wikilink",
             NodeValue::Underline => "underline",
             NodeValue::Subscript => "subscript",
             NodeValue::SpoileredText => "spoiler",
             NodeValue::EscapedTag(_) => "escaped_tag",
+            NodeValue::BlockId(..) => "block_id",
+            NodeValue::CommentInline(_) | NodeValue::MultilineComment(_) => "comment",
             NodeValue::Alert(_) => "alert",
+            NodeValue::Callout(_) => "callout",
+            NodeValue::CalloutTitle => "callout_title",
             NodeValue::Subtext => "subtext",
             NodeValue::BlockDirective(_) => "block_directive",
         }
@@ -788,6 +1470,8 @@ impl NodeValue {
             NodeValue::Paragraph
             | NodeValue::Heading(..)
             | NodeValue::CodeBlock(..)
+            | NodeValue::MathBlock(..)
+            | NodeValue::MultilineComment(..)
             | NodeValue::Subtext => true,
             #[cfg(feature = "phoenix_heex")]
             NodeValue::HeexBlock(..) => true,
@@ -801,6 +1485,7 @@ impl NodeValue {
 /// The struct contains metadata about the node's position in the original document, and the core
 /// enum, `NodeValue`.
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ast {
     /// The node value itself.
     pub value: NodeValue,
@@ -812,9 +1497,13 @@ pub struct Ast {
     /// [Attributes] on this node, if any.
     pub attrs: Option<Box<Attributes>>,
 
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) open: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) last_line_blank: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) table_visited: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) lines: Option<Box<BlockLines>>,
 }
 
@@ -822,6 +1511,7 @@ pub struct Ast {
 pub(crate) struct BlockLines {
     pub(crate) content: String,
     pub(crate) offsets: smallvec::SmallVec<[usize; 4]>,
+    pub(crate) escaped_pipes: Vec<LineColumn>,
 }
 
 impl Ast {
@@ -851,7 +1541,8 @@ const AST_SIZE_ASSERTION: [u8; 88] = [0; std::mem::size_of::<Ast>()];
 const AST_NODE_SIZE_ASSERTION: [u8; 136] = [0; std::mem::size_of::<AstNode<'_>>()];
 
 /// Represents the position in the source Markdown this node was rendered from.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sourcepos {
     /// The line and column of the first character of this node.
     pub start: LineColumn,
@@ -906,6 +1597,7 @@ impl From<(usize, usize, usize, usize)> for Sourcepos {
 /// Enable [`parse.sourcepos_chars`][crate::options::Parse#structfield.sourcepos_chars] to have
 /// column values reported as a Unicode character count instead.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LineColumn {
     /// The 1-based line number of the character.
     pub line: usize,
@@ -1024,9 +1716,11 @@ impl From<Ast> for AstNode<'_> {
 
 /// Validation errors produced by [arena_tree::Node::validate].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ValidationError<'a> {
     /// The type of a child node is not allowed in the parent node. This can happen when an inline
     /// node is found in a block container, a block is found in an inline node, etc.
+    #[non_exhaustive]
     InvalidChildType {
         /// The parent node.
         parent: Node<'a>,
@@ -1048,10 +1742,14 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
             NodeValue::FrontMatter(_) => {
                 return node_matches!(self, NodeValue::Document);
             }
+            NodeValue::CalloutTitle => {
+                return node_matches!(self, NodeValue::Callout(_));
+            }
             _ => {}
         }
 
         match self.data().value {
+            NodeValue::CommentInline(..) | NodeValue::MultilineComment(_) => false,
             NodeValue::Document
             | NodeValue::BlockQuote
             | NodeValue::FootnoteDefinition(_)
@@ -1062,7 +1760,10 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
                 child.block() && !matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..))
             }
             NodeValue::List(..) => matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..)),
-            NodeValue::DescriptionList => matches!(*child, NodeValue::DescriptionItem(_)),
+            NodeValue::DescriptionList => matches!(
+                *child,
+                NodeValue::DescriptionItem(_) | NodeValue::LinkReferenceDefinition(_)
+            ),
             NodeValue::DescriptionItem(_) => matches!(
                 *child,
                 NodeValue::DescriptionTerm | NodeValue::DescriptionDetails
@@ -1071,12 +1772,12 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
             NodeValue::ShortCode(..) => !child.block(),
             NodeValue::Paragraph
             | NodeValue::Heading(..)
-            | NodeValue::Emph
-            | NodeValue::Strong
+            | NodeValue::Emph(..)
+            | NodeValue::Strong(..)
             | NodeValue::Link(..)
             | NodeValue::Image(..)
             | NodeValue::WikiLink(..)
-            | NodeValue::Strikethrough
+            | NodeValue::Strikethrough(..)
             | NodeValue::Highlight
             | NodeValue::Insert
             | NodeValue::Superscript
@@ -1106,11 +1807,11 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
                     *child,
                     NodeValue::Text(..)
                     | NodeValue::Code(..)
-                    | NodeValue::Emph
-                    | NodeValue::Strong
+                    | NodeValue::Emph(..)
+                    | NodeValue::Strong(..)
                     | NodeValue::Link(..)
                     | NodeValue::Image(..)
-                    | NodeValue::Strikethrough
+                    | NodeValue::Strikethrough(..)
                     | NodeValue::Highlight
                     | NodeValue::Insert
                     | NodeValue::HtmlInline(..)
@@ -1124,6 +1825,8 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
                     | NodeValue::TaskItem(_)
                     | NodeValue::Escaped
                     | NodeValue::EscapedTag(_)
+                    | NodeValue::CommentInline(_)
+                    | NodeValue::BlockId(_)
                 )
             }
             NodeValue::MultilineBlockQuote(_) => {
@@ -1132,7 +1835,19 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
             NodeValue::Alert(_) => {
                 child.block() && !matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..))
             }
+            NodeValue::Callout(_)
+            | NodeValue::CalloutTitle => {
+                child.block() && !matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..))
+            }
             NodeValue::BlockDirective(_) => {
+                child.block() && !matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..))
+            }
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTable(..) => matches!(*child, NodeValue::GridTableRow(..)),
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTableRow(..) => matches!(*child, NodeValue::GridTableCell(..)),
+            #[cfg(feature = "grid_table")]
+            NodeValue::GridTableCell(..) => {
                 child.block() && !matches!(*child, NodeValue::Item(..) | NodeValue::TaskItem(..))
             }
 
@@ -1141,7 +1856,8 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
             NodeValue::FrontMatter(_)
             | NodeValue::CodeBlock(_)
             | NodeValue::HtmlBlock(_)
-            | NodeValue::ThematicBreak
+            | NodeValue::ThematicBreak(..)
+            | NodeValue::LinkReferenceDefinition(_)
             | NodeValue::Text(_)
             | NodeValue::SoftBreak
             | NodeValue::LineBreak
@@ -1149,7 +1865,9 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
             | NodeValue::HtmlInline(_)
             | NodeValue::Raw(_)
             | NodeValue::FootnoteReference(_)
-            | NodeValue::Math(_) => false,
+            | NodeValue::Math(_)
+            | NodeValue::MathBlock(_)
+            | NodeValue::BlockId(_) => false,
 
             #[cfg(feature = "phoenix_heex")]
             NodeValue::HeexBlock(_) | NodeValue::HeexInline(_) => false,
@@ -1209,6 +1927,7 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
                 NodeValue::Code(NodeCode { ref literal, .. }) => output.push_str(literal),
                 NodeValue::LineBreak | NodeValue::SoftBreak => output.push(' '),
                 NodeValue::Math(NodeMath { ref literal, .. }) => output.push_str(literal),
+                NodeValue::MathBlock(ref nmb) => output.push_str(&nmb.literal),
                 _ => stack.extend(node.reverse_children()),
             }
         }
@@ -1225,23 +1944,15 @@ impl<'a> arena_tree::Node<'a, RefCell<Ast>> {
                 return true;
             }
             match cur.data().value {
-                NodeValue::List(..) | NodeValue::Item(..) | NodeValue::TaskItem(..) => {
-                    it = cur.last_child()
-                }
+                NodeValue::List(..)
+                | NodeValue::Item(..)
+                | NodeValue::TaskItem(..)
+                | NodeValue::DescriptionList
+                | NodeValue::DescriptionItem(..)
+                | NodeValue::DescriptionDetails => it = cur.last_child(),
                 _ => it = None,
             };
         }
         false
-    }
-
-    pub(crate) fn containing_block(&'a self) -> Option<Node<'a>> {
-        let mut ch = Some(self);
-        while let Some(n) = ch {
-            if n.data().value.block() {
-                return Some(n);
-            }
-            ch = n.parent();
-        }
-        None
     }
 }
